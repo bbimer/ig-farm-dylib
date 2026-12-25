@@ -18,7 +18,20 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSString *)isolatedAccessGroup;
 + (NSString *)isolatedIDFVString;
 + (NSUInteger)patchedKeychainSlots;
-+ (NSString *)shortStatusSummary;
++ (NSString *)secTelemetrySummary;
+
+// Per-layer runtime toggles (saved in sandbox config.plist; apply on app restart)
++ (BOOL)isKeychainEnabled;
++ (void)setKeychainEnabled:(BOOL)enabled;
+
++ (BOOL)isAppGroupEnabled;
++ (void)setAppGroupEnabled:(BOOL)enabled;
+
++ (BOOL)isIDFVEnabled;
++ (void)setIDFVEnabled:(BOOL)enabled;
+
++ (BOOL)isCloudKitGuardEnabled;
++ (void)setCloudKitGuardEnabled:(BOOL)enabled;
 
 @end
 

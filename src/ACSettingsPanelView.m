@@ -508,12 +508,39 @@
     NSString *idfvShort = [IGIsolator isolatedIDFVString].length >= 13
         ? [[IGIsolator isolatedIDFVString] substringToIndex:13]
         : [IGIsolator isolatedIDFVString];
-    isoMeta.text = [NSString stringWithFormat:@"Bundle: %@\nInstall ID: %@ | Hooks: %lu\nIDFV: %@...",
+    isoMeta.text = [NSString stringWithFormat:@"Bundle: %@\nInstall ID: %@ | Hooks: %lu\nIDFV: %@...\n%@",
                     [IGIsolator bundleId],
                     [IGIsolator installId],
                     (unsigned long)[IGIsolator patchedKeychainSlots],
-                    idfvShort];
+                    idfvShort,
+                    [IGIsolator secTelemetrySummary]];
     [isoStack addArrangedSubview:isoMeta];
+
+    // Live diagnostic toggles (apply on app restart, no IPA re-sign needed)
+    NSArray<NSDictionary *> *isoToggles = @[
+        @{@"title": @"Keychain SandboxVault", @"on": @([IGIsolator isKeychainEnabled]), @"tag": @1},
+        @{@"title": @"AppGroup / Suite изоляция", @"on": @([IGIsolator isAppGroupEnabled]), @"tag": @2},
+        @{@"title": @"Уникальный IDFV", @"on": @([IGIsolator isIDFVEnabled]), @"tag": @3},
+        @{@"title": @"CloudKit фикс", @"on": @([IGIsolator isCloudKitGuardEnabled]), @"tag": @4},
+    ];
+    for (NSDictionary *row in isoToggles) {
+        UIStackView *tRow = [[UIStackView alloc] init];
+        tRow.axis = UILayoutConstraintAxisHorizontal;
+        tRow.alignment = UIStackViewAlignmentCenter;
+        UILabel *tLbl = [[UILabel alloc] init];
+        tLbl.text = row[@"title"];
+        tLbl.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+        tLbl.textColor = [UIColor whiteColor];
+        UISwitch *tSw = [[UISwitch alloc] init];
+        tSw.on = [row[@"on"] boolValue];
+        tSw.tag = [row[@"tag"] integerValue];
+        tSw.transform = CGAffineTransformMakeScale(0.74, 0.74);
+        [tSw addTarget:self action:@selector(isoLayerSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+        [tRow addArrangedSubview:tLbl];
+        [tRow addArrangedSubview:tSw];
+        [isoStack addArrangedSubview:tRow];
+    }
+
     [self.contentStack addArrangedSubview:isoCard];
 
     // Create / Import / Export buttons
@@ -840,6 +867,17 @@
     } else {
         [self emitToast:err.localizedDescription ?: @"В буфере нет валидного JSON"];
     }
+}
+
+- (void)isoLayerSwitchChanged:(UISwitch *)sw {
+    switch (sw.tag) {
+        case 1: [IGIsolator setKeychainEnabled:sw.isOn]; break;
+        case 2: [IGIsolator setAppGroupEnabled:sw.isOn]; break;
+        case 3: [IGIsolator setIDFVEnabled:sw.isOn]; break;
+        case 4: [IGIsolator setCloudKitGuardEnabled:sw.isOn]; break;
+        default: break;
+    }
+    [self emitToast:@"Сохранено - перезапусти инсту (свайп вверх)"];
 }
 
 #pragma mark - Quick Marker Editor Modal

@@ -2,14 +2,14 @@
 //  IGIsolator.m
 //  IGFarm / IGIsolator
 //
-//  Clean per-clone isolation modeled on zxPluginsInject + IGSideloadFix + LiveContainer:
-//  - Hooks ONLY SecItemAdd / SecItemCopyMatching / SecItemUpdate / SecItemDelete
-//    for GenericPassword & InternetPassword (never touches SecKeyCreateWithData /
-//    ephemeral crypto keys used by Instagram #PWD_INSTAGRAM Bloks password encryption!)
-//  - Redirects NSFileManager App Groups into private sandbox
-//  - Redirects ONLY shared "group.*" NSUserDefaults suites into private sandbox domain
-//  - Blocks sideloaded CloudKit entitlement errors (CKContainer / CKEntitlements)
-//  - Assigns unique persistent IDFV per clone install
+//  v1.0.3:
+//  - Replaces entitlement-dependent Prefix Keychain hacks with a thread-safe,
+//    spec-faithful local SandboxVault (keychain_vault.plist inside the clone's
+//    private sandbox) for GenericPassword & InternetPassword items.
+//  - Leaves SecKey* / Certificate / Identity 100% native so #PWD_INSTAGRAM
+//    Bloks password encryption and TLS work untouched.
+//  - Exposes 4 per-layer runtime toggles (Keychain, AppGroup, IDFV, CloudKit)
+//    persisted in config.plist for instant on-device diagnostics without re-signing.
 //
 
 #import "IGIsolator.h"
@@ -20,31 +20,41 @@
 #import <dlfcn.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <pthread.h>
 #import <string.h>
-
-typedef NS_ENUM(NSInteger, IGKeychainIsoMode) {
-    IGKeychainIsoModeNone = 0,
-    IGKeychainIsoModePartition = 1, // Dedicated securityd group: <TeamID>.<BundleID>.iso.<InstallID>
-    IGKeychainIsoModePrefix = 2,    // Fallback: namespace GenericPassword/InternetPassword service/server
-};
 
 #pragma mark - Global State
 
 static BOOL gIsoActive = NO;
-static IGKeychainIsoMode gKeychainMode = IGKeychainIsoModeNone;
 static NSString *gRealBundleID = nil;
 static NSString *gInstallID = nil;
-static NSString *gIsolatedAccessGroup = nil;
-static NSString *gNamespacePrefix = nil;
+static NSString *gDefaultAccessGroup = nil;
 static NSString *gIsolatedGroupsRootPath = nil;
 static NSUUID *gIsolatedIDFV = nil;
+
+// Runtime toggles (loaded at constructor time from config.plist)
+static BOOL gCfgKeychain = YES;
+static BOOL gCfgAppGroup = YES;
+static BOOL gCfgIDFV = YES;
+static BOOL gCfgCloudKit = YES;
+
+// SandboxVault state
+static pthread_mutex_t gVaultLock = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableArray<NSMutableDictionary *> *gVaultItems = nil;
+static NSString *gVaultFilePath = nil;
+
+// Telemetry counters
+static volatile uint32_t gCntAdd = 0;
+static volatile uint32_t gCntCopy = 0;
+static volatile uint32_t gCntUpd = 0;
+static volatile uint32_t gCntDel = 0;
 
 static OSStatus (*orig_SecItemAdd)(CFDictionaryRef attributes, CFTypeRef *result) = NULL;
 static OSStatus (*orig_SecItemCopyMatching)(CFDictionaryRef query, CFTypeRef *result) = NULL;
 static OSStatus (*orig_SecItemUpdate)(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) = NULL;
 static OSStatus (*orig_SecItemDelete)(CFDictionaryRef query) = NULL;
 
-#pragma mark - Persistent Per-Install Identity Helpers
+#pragma mark - Support Directory & Config Persistence
 
 static NSString *ig_isolatorSupportDir(void) {
     NSString *base = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/IGIsolator"];
@@ -55,6 +65,35 @@ static NSString *ig_isolatorSupportDir(void) {
         [url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
     }
     return base;
+}
+
+static NSString *ig_configFilePath(void) {
+    return [ig_isolatorSupportDir() stringByAppendingPathComponent:@"config.plist"];
+}
+
+static void ig_loadConfig(void) {
+    NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:ig_configFilePath()];
+    if (![dict isKindOfClass:[NSDictionary class]]) {
+        gCfgKeychain = YES;
+        gCfgAppGroup = YES;
+        gCfgIDFV = YES;
+        gCfgCloudKit = YES;
+        return;
+    }
+    gCfgKeychain = dict[@"keychain"] ? [dict[@"keychain"] boolValue] : YES;
+    gCfgAppGroup = dict[@"appGroup"] ? [dict[@"appGroup"] boolValue] : YES;
+    gCfgIDFV     = dict[@"idfv"]     ? [dict[@"idfv"] boolValue]     : YES;
+    gCfgCloudKit = dict[@"cloudKit"] ? [dict[@"cloudKit"] boolValue] : YES;
+}
+
+static void ig_saveConfig(void) {
+    NSDictionary *dict = @{
+        @"keychain": @(gCfgKeychain),
+        @"appGroup": @(gCfgAppGroup),
+        @"idfv":     @(gCfgIDFV),
+        @"cloudKit": @(gCfgCloudKit),
+    };
+    [dict writeToFile:ig_configFilePath() atomically:YES];
 }
 
 static NSString *ig_loadOrCreateInstallID(void) {
@@ -120,279 +159,381 @@ static bool ig_rebindFilter(const struct mach_header_64 *header, const char *ima
     return !ig_isAppleSystemImage(imagePath);
 }
 
-#pragma mark - Keychain Query Isolation Helpers (Password Items Only)
+#pragma mark - SandboxVault Implementation (GenericPassword & InternetPassword)
 
-// Only isolate GenericPassword & InternetPassword (session tokens, account lists, cookies).
-// Never mutate kSecClassKey / Certificate / Identity so RSA/EC/SecureEnclave password
-// encryption (#PWD_INSTAGRAM) and TLS/attestation keys work 100% natively.
-static BOOL ig_shouldIsolateSecDict(NSDictionary *dict) {
-    id secClass = dict[(__bridge id)kSecClass];
-    if (!secClass) {
-        // Persistent-ref delete/update without kSecClass: only touch if kSecAttrAccessGroup was passed
-        return dict[(__bridge id)kSecAttrAccessGroup] != nil;
+static BOOL ig_isPlistSafeValue(id val) {
+    return ([val isKindOfClass:[NSString class]] ||
+            [val isKindOfClass:[NSData class]] ||
+            [val isKindOfClass:[NSNumber class]] ||
+            [val isKindOfClass:[NSDate class]]);
+}
+
+static void ig_vaultLoadLocked(void) {
+    if (gVaultItems != nil) return;
+    gVaultItems = [NSMutableArray array];
+    if (!gVaultFilePath) {
+        gVaultFilePath = [ig_isolatorSupportDir() stringByAppendingPathComponent:@"keychain_vault.plist"];
     }
+    NSData *raw = [NSData dataWithContentsOfFile:gVaultFilePath];
+    if (raw.length > 0) {
+        id parsed = [NSPropertyListSerialization propertyListWithData:raw
+                                                              options:NSPropertyListMutableContainersAndLeaves
+                                                               format:NULL
+                                                                error:nil];
+        if ([parsed isKindOfClass:[NSArray class]]) {
+            for (id item in (NSArray *)parsed) {
+                if ([item isKindOfClass:[NSDictionary class]]) {
+                    [gVaultItems addObject:[(NSDictionary *)item mutableCopy]];
+                }
+            }
+        }
+    }
+}
+
+static void ig_vaultSaveLocked(void) {
+    if (!gVaultItems || !gVaultFilePath) return;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:gVaultItems
+                                                              format:NSPropertyListBinaryFormat_v1_0
+                                                             options:0
+                                                               error:nil];
+    if (data) {
+        [data writeToFile:gVaultFilePath
+                  options:(NSDataWritingAtomic | NSDataWritingFileProtectionNone)
+                    error:nil];
+    }
+}
+
+static BOOL ig_isVaultHandledQuery(NSDictionary *dict) {
+    if (!dict) return NO;
+    id secClass = dict[(__bridge id)kSecClass];
     if ([secClass isEqual:(__bridge id)kSecClassGenericPassword] ||
         [secClass isEqual:(__bridge id)kSecClassInternetPassword]) {
         return YES;
     }
+    if (!secClass && [dict[(__bridge id)kSecValuePersistentRef] isKindOfClass:[NSData class]]) {
+        NSData *pref = (NSData *)dict[(__bridge id)kSecValuePersistentRef];
+        if (pref.length == 22 && memcmp(pref.bytes, "IGVLT:", 6) == 0) {
+            return YES;
+        }
+    }
     return NO;
 }
 
-static NSString *ig_prefixString(NSString *val) {
-    if (!gNamespacePrefix || !val) return val;
-    if ([val hasPrefix:gNamespacePrefix]) return val;
-    return [gNamespacePrefix stringByAppendingString:val];
+static NSArray<NSString *> *ig_searchableKeys(void) {
+    static NSArray<NSString *> *keys = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keys = @[
+            (__bridge NSString *)kSecAttrAccount,
+            (__bridge NSString *)kSecAttrService,
+            (__bridge NSString *)kSecAttrGeneric,
+            (__bridge NSString *)kSecAttrLabel,
+            (__bridge NSString *)kSecAttrDescription,
+            (__bridge NSString *)kSecAttrComment,
+            (__bridge NSString *)kSecAttrServer,
+            (__bridge NSString *)kSecAttrSecurityDomain,
+            (__bridge NSString *)kSecAttrPath,
+            (__bridge NSString *)kSecAttrPort,
+            (__bridge NSString *)kSecAttrProtocol,
+            (__bridge NSString *)kSecAttrAuthenticationType,
+        ];
+    });
+    return keys;
 }
 
-static NSString *ig_stripPrefixString(NSString *val) {
-    if (!gNamespacePrefix || !val) return val;
-    if ([val hasPrefix:gNamespacePrefix]) {
-        return [val substringFromIndex:gNamespacePrefix.length];
+static BOOL ig_entryMatchesPrimaryKey(NSDictionary *entry, NSDictionary *candidate) {
+    id cls1 = entry[(__bridge id)kSecClass];
+    id cls2 = candidate[(__bridge id)kSecClass];
+    if (![cls1 isEqual:cls2]) return NO;
+
+    NSString *acct1 = entry[(__bridge id)kSecAttrAccount] ?: @"";
+    NSString *acct2 = candidate[(__bridge id)kSecAttrAccount] ?: @"";
+    if (![acct1 isEqual:acct2]) return NO;
+
+    if ([cls1 isEqual:(__bridge id)kSecClassGenericPassword]) {
+        NSString *svc1 = entry[(__bridge id)kSecAttrService] ?: @"";
+        NSString *svc2 = candidate[(__bridge id)kSecAttrService] ?: @"";
+        return [svc1 isEqual:svc2];
+    } else {
+        NSString *srv1 = entry[(__bridge id)kSecAttrServer] ?: @"";
+        NSString *srv2 = candidate[(__bridge id)kSecAttrServer] ?: @"";
+        id port1 = entry[(__bridge id)kSecAttrPort] ?: @0;
+        id port2 = candidate[(__bridge id)kSecAttrPort] ?: @0;
+        id proto1 = entry[(__bridge id)kSecAttrProtocol] ?: @"";
+        id proto2 = candidate[(__bridge id)kSecAttrProtocol] ?: @"";
+        NSString *path1 = entry[(__bridge id)kSecAttrPath] ?: @"";
+        NSString *path2 = candidate[(__bridge id)kSecAttrPath] ?: @"";
+        return ([srv1 isEqual:srv2] && [port1 isEqual:port2] && [proto1 isEqual:proto2] && [path1 isEqual:path2]);
     }
-    return val;
 }
 
-static NSMutableDictionary *ig_rewriteSecDict(CFDictionaryRef original, BOOL isAddOperation, BOOL isUpdateAttributes) {
-    if (!original) return nil;
-    NSDictionary *src = (__bridge NSDictionary *)original;
-    if (!ig_shouldIsolateSecDict(src)) {
+static BOOL ig_entryMatchesQuery(NSDictionary *entry, NSDictionary *query) {
+    id pref = query[(__bridge id)kSecValuePersistentRef];
+    if ([pref isKindOfClass:[NSData class]]) {
+        return [entry[@"__pref"] isEqual:pref];
+    }
+
+    id qClass = query[(__bridge id)kSecClass];
+    if (qClass && ![entry[(__bridge id)kSecClass] isEqual:qClass]) {
+        return NO;
+    }
+
+    for (NSString *k in ig_searchableKeys()) {
+        id qVal = query[k];
+        if (qVal != nil) {
+            id eVal = entry[k];
+            if (!eVal || ![eVal isEqual:qVal]) {
+                return NO;
+            }
+        }
+    }
+    return YES;
+}
+
+static id ig_formatVaultEntry(NSDictionary *entry, NSDictionary *query) {
+    BOOL wantData = [query[(__bridge id)kSecReturnData] boolValue];
+    BOOL wantAttrs = [query[(__bridge id)kSecReturnAttributes] boolValue];
+    BOOL wantPRef = [query[(__bridge id)kSecReturnPersistentRef] boolValue];
+
+    if (!wantData && !wantAttrs && !wantPRef) {
         return nil;
     }
 
-    NSMutableDictionary *copy = [src mutableCopy];
-
-    // 1. Access group rewrite
-    if (gIsolatedAccessGroup.length > 0) {
-        if (!isUpdateAttributes || copy[(__bridge id)kSecAttrAccessGroup] != nil) {
-            copy[(__bridge id)kSecAttrAccessGroup] = gIsolatedAccessGroup;
+    if (wantAttrs || (wantData && wantPRef)) {
+        NSMutableDictionary *out = [NSMutableDictionary dictionary];
+        for (NSString *k in entry) {
+            if ([k hasPrefix:@"__"]) continue;
+            if ([k isEqualToString:(__bridge NSString *)kSecValueData]) continue;
+            out[k] = entry[k];
         }
+        out[(__bridge id)kSecAttrAccessGroup] = gDefaultAccessGroup.length > 0
+            ? gDefaultAccessGroup
+            : (gRealBundleID ?: @"default");
+        if (wantData) {
+            out[(__bridge id)kSecValueData] = entry[(__bridge id)kSecValueData] ?: [NSData data];
+        }
+        if (wantPRef && entry[@"__pref"]) {
+            out[(__bridge id)kSecValuePersistentRef] = entry[@"__pref"];
+        }
+        return out;
     }
 
-    // 2. Fallback prefix namespacing (only when cert disallows per-install partition group)
-    if (gKeychainMode == IGKeychainIsoModePrefix && gNamespacePrefix.length > 0) {
-        id secClass = copy[(__bridge id)kSecClass];
-        BOOL isGeneric = [secClass isEqual:(__bridge id)kSecClassGenericPassword];
-        BOOL isInternet = [secClass isEqual:(__bridge id)kSecClassInternetPassword];
-
-        if (isGeneric) {
-            id svc = copy[(__bridge id)kSecAttrService];
-            if ([svc isKindOfClass:[NSString class]]) {
-                copy[(__bridge id)kSecAttrService] = ig_prefixString((NSString *)svc);
-            } else if (isAddOperation) {
-                copy[(__bridge id)kSecAttrService] = [gNamespacePrefix stringByAppendingString:@"__default__"];
-            }
-        } else if (isInternet) {
-            id srv = copy[(__bridge id)kSecAttrServer];
-            if ([srv isKindOfClass:[NSString class]]) {
-                copy[(__bridge id)kSecAttrServer] = ig_prefixString((NSString *)srv);
-            } else if (isAddOperation) {
-                copy[(__bridge id)kSecAttrServer] = [gNamespacePrefix stringByAppendingString:@"__default__"];
-            }
-        }
+    if (wantData) {
+        return entry[(__bridge id)kSecValueData] ?: [NSData data];
     }
 
-    return copy;
+    return entry[@"__pref"];
 }
 
-static BOOL ig_dictBelongsToClonePrefix(NSDictionary *item) {
-    if (gKeychainMode != IGKeychainIsoModePrefix || gNamespacePrefix.length == 0) return YES;
-
-    id svc = item[(__bridge id)kSecAttrService];
-    if ([svc isKindOfClass:[NSString class]]) {
-        return [(NSString *)svc hasPrefix:gNamespacePrefix];
-    }
-    id srv = item[(__bridge id)kSecAttrServer];
-    if ([srv isKindOfClass:[NSString class]]) {
-        return [(NSString *)srv hasPrefix:gNamespacePrefix];
-    }
-    return NO;
+static NSData *ig_generatePersistentRef(void) {
+    uint8_t randBytes[16];
+    arc4random_buf(randBytes, sizeof(randBytes));
+    NSMutableData *d = [NSMutableData dataWithCapacity:22];
+    [d appendBytes:"IGVLT:" length:6];
+    [d appendBytes:randBytes length:16];
+    return [d copy];
 }
 
-static NSDictionary *ig_unprefixReturnedDict(NSDictionary *item) {
-    if (gKeychainMode != IGKeychainIsoModePrefix || gNamespacePrefix.length == 0) return item;
-    NSMutableDictionary *clean = [item mutableCopy];
-    id svc = clean[(__bridge id)kSecAttrService];
-    if ([svc isKindOfClass:[NSString class]]) {
-        NSString *stripped = ig_stripPrefixString((NSString *)svc);
-        if ([stripped isEqualToString:@"__default__"]) {
-            [clean removeObjectForKey:(__bridge id)kSecAttrService];
-        } else {
-            clean[(__bridge id)kSecAttrService] = stripped;
+static NSMutableDictionary *ig_buildStoredEntryFromAddAttributes(NSDictionary *attrs) {
+    NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+    id secClass = attrs[(__bridge id)kSecClass];
+    entry[(__bridge id)kSecClass] = secClass;
+
+    id ag = attrs[(__bridge id)kSecAttrAccessGroup];
+    entry[@"__vgroup"] = ([ag isKindOfClass:[NSString class]] && [(NSString *)ag length] > 0)
+        ? ag
+        : @"__default__";
+    entry[@"__pref"] = ig_generatePersistentRef();
+
+    // Normalize primary defaults to match securityd behavior
+    entry[(__bridge id)kSecAttrAccount] = @"";
+    if ([secClass isEqual:(__bridge id)kSecClassGenericPassword]) {
+        entry[(__bridge id)kSecAttrService] = @"";
+    } else {
+        entry[(__bridge id)kSecAttrServer] = @"";
+        entry[(__bridge id)kSecAttrPath] = @"";
+        entry[(__bridge id)kSecAttrPort] = @0;
+        entry[(__bridge id)kSecAttrProtocol] = @"";
+    }
+
+    for (id key in attrs) {
+        if (![key isKindOfClass:[NSString class]]) continue;
+        NSString *ks = (NSString *)key;
+        if ([ks isEqualToString:(__bridge NSString *)kSecReturnData] ||
+            [ks isEqualToString:(__bridge NSString *)kSecReturnAttributes] ||
+            [ks isEqualToString:(__bridge NSString *)kSecReturnPersistentRef] ||
+            [ks isEqualToString:(__bridge NSString *)kSecReturnRef] ||
+            [ks isEqualToString:(__bridge NSString *)kSecMatchLimit] ||
+            [ks isEqualToString:(__bridge NSString *)kSecAttrAccessGroup] ||
+            [ks isEqualToString:(__bridge NSString *)kSecAttrAccessControl]) {
+            continue;
+        }
+        id val = attrs[ks];
+        if (ig_isPlistSafeValue(val)) {
+            entry[ks] = val;
         }
     }
-    id srv = clean[(__bridge id)kSecAttrServer];
-    if ([srv isKindOfClass:[NSString class]]) {
-        NSString *stripped = ig_stripPrefixString((NSString *)srv);
-        if ([stripped isEqualToString:@"__default__"]) {
-            [clean removeObjectForKey:(__bridge id)kSecAttrServer];
-        } else {
-            clean[(__bridge id)kSecAttrServer] = stripped;
-        }
+
+    NSDate *now = [NSDate date];
+    entry[(__bridge id)kSecAttrCreationDate] = now;
+    entry[(__bridge id)kSecAttrModificationDate] = now;
+    if (!entry[(__bridge id)kSecValueData]) {
+        entry[(__bridge id)kSecValueData] = [NSData data];
     }
-    return clean;
+    return entry;
 }
 
 #pragma mark - Hooked SecItem Functions
 
 static OSStatus hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
+    __sync_fetch_and_add(&gCntAdd, 1);
     if (!orig_SecItemAdd) return errSecUnimplemented;
-    NSMutableDictionary *mod = ig_rewriteSecDict(attributes, YES, NO);
-    if (!mod) {
+    NSDictionary *attrs = (__bridge NSDictionary *)attributes;
+    if (!gCfgKeychain || !ig_isVaultHandledQuery(attrs)) {
         return orig_SecItemAdd(attributes, result);
     }
-    OSStatus status = orig_SecItemAdd((__bridge CFDictionaryRef)mod, result);
-    if (status == errSecParam || status == errSecMissingEntitlement) {
-        return orig_SecItemAdd(attributes, result);
-    }
-    if (status == errSecSuccess && result && *result && gKeychainMode == IGKeychainIsoModePrefix) {
-        id obj = (__bridge id)(*result);
-        if ([obj isKindOfClass:[NSDictionary class]]) {
-            NSDictionary *cleaned = ig_unprefixReturnedDict((NSDictionary *)obj);
-            CFRelease(*result);
-            *result = CFBridgingRetain(cleaned);
+
+    pthread_mutex_lock(&gVaultLock);
+    ig_vaultLoadLocked();
+
+    NSMutableDictionary *newEntry = ig_buildStoredEntryFromAddAttributes(attrs);
+    for (NSDictionary *existing in gVaultItems) {
+        if (ig_entryMatchesPrimaryKey(existing, newEntry)) {
+            pthread_mutex_unlock(&gVaultLock);
+            return errSecDuplicateItem;
         }
     }
-    return status;
+
+    [gVaultItems addObject:newEntry];
+    ig_vaultSaveLocked();
+
+    if (result) {
+        id formatted = ig_formatVaultEntry(newEntry, attrs);
+        if (formatted) {
+            *result = CFBridgingRetain(formatted);
+        }
+    }
+    pthread_mutex_unlock(&gVaultLock);
+    return errSecSuccess;
 }
 
 static OSStatus hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
+    __sync_fetch_and_add(&gCntCopy, 1);
     if (!orig_SecItemCopyMatching) return errSecUnimplemented;
-    NSMutableDictionary *mod = ig_rewriteSecDict(query, NO, NO);
-    if (!mod) {
+    NSDictionary *q = (__bridge NSDictionary *)query;
+    if (!gCfgKeychain || !ig_isVaultHandledQuery(q)) {
         return orig_SecItemCopyMatching(query, result);
     }
 
-    BOOL needsPostFilter = NO;
-    BOOL origWantedAttrs = NO;
-    BOOL origWantedAll = NO;
-    if (gKeychainMode == IGKeychainIsoModePrefix) {
-        NSDictionary *origDict = (__bridge NSDictionary *)query;
-        BOOL hasFilterAttr = (origDict[(__bridge id)kSecAttrService] != nil ||
-                              origDict[(__bridge id)kSecAttrServer] != nil);
-        if (!hasFilterAttr) {
-            needsPostFilter = YES;
-            origWantedAttrs = [origDict[(__bridge id)kSecReturnAttributes] boolValue];
-            id limitVal = origDict[(__bridge id)kSecMatchLimit];
-            origWantedAll = (limitVal != nil && [limitVal isEqual:(__bridge id)kSecMatchLimitAll]);
-            mod[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitAll;
-            mod[(__bridge id)kSecReturnAttributes] = @YES;
+    pthread_mutex_lock(&gVaultLock);
+    ig_vaultLoadLocked();
+
+    id limit = q[(__bridge id)kSecMatchLimit];
+    BOOL matchAll = (limit != nil && [limit isEqual:(__bridge id)kSecMatchLimitAll]);
+
+    NSMutableArray *matches = [NSMutableArray array];
+    for (NSDictionary *entry in gVaultItems) {
+        if (ig_entryMatchesQuery(entry, q)) {
+            [matches addObject:entry];
+            if (!matchAll) break;
         }
     }
 
-    OSStatus status = orig_SecItemCopyMatching((__bridge CFDictionaryRef)mod, result);
-    if (status == errSecParam || status == errSecMissingEntitlement) {
-        return orig_SecItemCopyMatching(query, result);
+    if (matches.count == 0) {
+        pthread_mutex_unlock(&gVaultLock);
+        return errSecItemNotFound;
     }
 
-    if (status == errSecSuccess && result && *result && gKeychainMode == IGKeychainIsoModePrefix) {
-        id obj = (__bridge id)(*result);
-        if ([obj isKindOfClass:[NSArray class]]) {
-            NSMutableArray *filtered = [NSMutableArray array];
-            for (id elem in (NSArray *)obj) {
-                if ([elem isKindOfClass:[NSDictionary class]]) {
-                    NSDictionary *d = (NSDictionary *)elem;
-                    if (!needsPostFilter || ig_dictBelongsToClonePrefix(d)) {
-                        if (needsPostFilter && !origWantedAttrs && d[(__bridge id)kSecValueData]) {
-                            [filtered addObject:d[(__bridge id)kSecValueData]];
-                        } else {
-                            [filtered addObject:ig_unprefixReturnedDict(d)];
-                        }
-                    }
-                } else if (!needsPostFilter) {
-                    [filtered addObject:elem];
-                }
+    if (result) {
+        if (matchAll) {
+            NSMutableArray *outArr = [NSMutableArray arrayWithCapacity:matches.count];
+            for (NSDictionary *m in matches) {
+                id fmt = ig_formatVaultEntry(m, q);
+                if (fmt) [outArr addObject:fmt];
             }
-            CFRelease(*result);
-            if (filtered.count == 0) {
-                *result = NULL;
-                return errSecItemNotFound;
+            *result = CFBridgingRetain(outArr);
+        } else {
+            id fmt = ig_formatVaultEntry(matches.firstObject, q);
+            if (fmt) {
+                *result = CFBridgingRetain(fmt);
             }
-            if (needsPostFilter && !origWantedAll) {
-                *result = CFBridgingRetain(filtered.firstObject);
-            } else {
-                *result = CFBridgingRetain(filtered);
-            }
-        } else if ([obj isKindOfClass:[NSDictionary class]]) {
-            NSDictionary *d = (NSDictionary *)obj;
-            if (needsPostFilter && !ig_dictBelongsToClonePrefix(d)) {
-                CFRelease(*result);
-                *result = NULL;
-                return errSecItemNotFound;
-            }
-            id replacement = (needsPostFilter && !origWantedAttrs && d[(__bridge id)kSecValueData])
-                ? d[(__bridge id)kSecValueData]
-                : ig_unprefixReturnedDict(d);
-            CFRelease(*result);
-            *result = CFBridgingRetain(replacement);
         }
     }
 
-    return status;
+    pthread_mutex_unlock(&gVaultLock);
+    return errSecSuccess;
 }
 
 static OSStatus hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) {
+    __sync_fetch_and_add(&gCntUpd, 1);
     if (!orig_SecItemUpdate) return errSecUnimplemented;
-    NSMutableDictionary *qMod = ig_rewriteSecDict(query, NO, NO);
-    NSMutableDictionary *aMod = ig_rewriteSecDict(attributesToUpdate, NO, YES);
-    if (!qMod) {
+    NSDictionary *q = (__bridge NSDictionary *)query;
+    NSDictionary *upd = (__bridge NSDictionary *)attributesToUpdate;
+    if (!gCfgKeychain || !ig_isVaultHandledQuery(q)) {
         return orig_SecItemUpdate(query, attributesToUpdate);
     }
-    OSStatus status = orig_SecItemUpdate((__bridge CFDictionaryRef)qMod,
-                                         aMod ? (__bridge CFDictionaryRef)aMod : attributesToUpdate);
-    if (status == errSecParam || status == errSecMissingEntitlement) {
-        return orig_SecItemUpdate(query, attributesToUpdate);
+
+    pthread_mutex_lock(&gVaultLock);
+    ig_vaultLoadLocked();
+
+    BOOL updatedAny = NO;
+    NSDate *now = [NSDate date];
+    for (NSMutableDictionary *entry in gVaultItems) {
+        if (!ig_entryMatchesQuery(entry, q)) continue;
+        for (id key in upd) {
+            if (![key isKindOfClass:[NSString class]]) continue;
+            NSString *ks = (NSString *)key;
+            if ([ks isEqualToString:(__bridge NSString *)kSecClass] ||
+                [ks isEqualToString:(__bridge NSString *)kSecAttrAccessGroup] ||
+                [ks isEqualToString:(__bridge NSString *)kSecAttrAccessControl]) {
+                continue;
+            }
+            id val = upd[ks];
+            if (ig_isPlistSafeValue(val)) {
+                entry[ks] = val;
+            }
+        }
+        entry[(__bridge id)kSecAttrModificationDate] = now;
+        updatedAny = YES;
     }
-    return status;
+
+    if (updatedAny) {
+        ig_vaultSaveLocked();
+    }
+    pthread_mutex_unlock(&gVaultLock);
+    return updatedAny ? errSecSuccess : errSecItemNotFound;
 }
 
 static OSStatus hook_SecItemDelete(CFDictionaryRef query) {
+    __sync_fetch_and_add(&gCntDel, 1);
     if (!orig_SecItemDelete) return errSecUnimplemented;
-    NSMutableDictionary *qMod = ig_rewriteSecDict(query, NO, NO);
-    if (!qMod) {
+    NSDictionary *q = (__bridge NSDictionary *)query;
+    if (!gCfgKeychain || !ig_isVaultHandledQuery(q)) {
         return orig_SecItemDelete(query);
     }
 
-    if (gKeychainMode == IGKeychainIsoModePrefix) {
-        NSDictionary *origDict = (__bridge NSDictionary *)query;
-        BOOL hasFilterAttr = (origDict[(__bridge id)kSecAttrService] != nil ||
-                              origDict[(__bridge id)kSecAttrServer] != nil);
-        if (!hasFilterAttr) {
-            NSMutableDictionary *listQuery = [qMod mutableCopy];
-            listQuery[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitAll;
-            listQuery[(__bridge id)kSecReturnAttributes] = @YES;
-            listQuery[(__bridge id)kSecReturnPersistentRef] = @YES;
-            CFTypeRef itemsRef = NULL;
-            OSStatus st = orig_SecItemCopyMatching((__bridge CFDictionaryRef)listQuery, &itemsRef);
-            if (st != errSecSuccess || !itemsRef) {
-                return errSecItemNotFound;
-            }
-            NSArray *items = CFBridgingRelease(itemsRef);
-            if (![items isKindOfClass:[NSArray class]]) return errSecItemNotFound;
-            BOOL deletedAny = NO;
-            for (id elem in items) {
-                if (![elem isKindOfClass:[NSDictionary class]]) continue;
-                NSDictionary *d = (NSDictionary *)elem;
-                if (!ig_dictBelongsToClonePrefix(d)) continue;
-                id pref = d[(__bridge id)kSecValuePersistentRef];
-                if (pref) {
-                    NSDictionary *delOne = @{ (__bridge id)kSecValuePersistentRef: pref };
-                    if (orig_SecItemDelete((__bridge CFDictionaryRef)delOne) == errSecSuccess) {
-                        deletedAny = YES;
-                    }
-                }
-            }
-            return deletedAny ? errSecSuccess : errSecItemNotFound;
+    pthread_mutex_lock(&gVaultLock);
+    ig_vaultLoadLocked();
+
+    NSMutableIndexSet *toRemove = [NSMutableIndexSet indexSet];
+    for (NSUInteger i = 0; i < gVaultItems.count; i++) {
+        if (ig_entryMatchesQuery(gVaultItems[i], q)) {
+            [toRemove addIndex:i];
         }
     }
 
-    OSStatus status = orig_SecItemDelete((__bridge CFDictionaryRef)qMod);
-    if (status == errSecParam || status == errSecMissingEntitlement) {
-        return orig_SecItemDelete(query);
+    if (toRemove.count == 0) {
+        pthread_mutex_unlock(&gVaultLock);
+        return errSecItemNotFound;
     }
-    return status;
+
+    [gVaultItems removeObjectsAtIndexes:toRemove];
+    ig_vaultSaveLocked();
+    pthread_mutex_unlock(&gVaultLock);
+    return errSecSuccess;
 }
 
-#pragma mark - Keychain Partition Discovery
+#pragma mark - Keychain Setup
 
 static void ig_configureKeychainIsolation(void) {
     orig_SecItemAdd = (OSStatus (*)(CFDictionaryRef, CFTypeRef *))dlsym(RTLD_DEFAULT, "SecItemAdd");
@@ -404,7 +545,7 @@ static void ig_configureKeychainIsolation(void) {
         return;
     }
 
-    // Step 1: Discover app's default access group & Team ID
+    // Discover real default access group once for realistic attribute reporting
     NSString *probeAcct = [NSString stringWithFormat:@"__igiso_probe_%@", gInstallID];
     NSDictionary *probeQuery = @{
         (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
@@ -412,7 +553,6 @@ static void ig_configureKeychainIsolation(void) {
         (__bridge id)kSecAttrService: @"__igiso_probe_svc",
         (__bridge id)kSecReturnAttributes: @YES,
     };
-
     CFTypeRef probeResult = NULL;
     OSStatus st = orig_SecItemCopyMatching((__bridge CFDictionaryRef)probeQuery, &probeResult);
     if (st == errSecItemNotFound) {
@@ -420,68 +560,31 @@ static void ig_configureKeychainIsolation(void) {
         addProbe[(__bridge id)kSecValueData] = [@"1" dataUsingEncoding:NSUTF8StringEncoding];
         st = orig_SecItemAdd((__bridge CFDictionaryRef)addProbe, &probeResult);
     }
-
-    NSString *defaultGroup = nil;
     if (st == errSecSuccess && probeResult) {
         NSDictionary *dict = CFBridgingRelease(probeResult);
         if ([dict isKindOfClass:[NSDictionary class]]) {
             id ag = dict[(__bridge id)kSecAttrAccessGroup];
             if ([ag isKindOfClass:[NSString class]]) {
-                defaultGroup = (NSString *)ag;
+                gDefaultAccessGroup = (NSString *)ag;
             }
         }
     } else if (probeResult) {
         CFRelease(probeResult);
     }
-
     orig_SecItemDelete((__bridge CFDictionaryRef)@{
         (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
         (__bridge id)kSecAttrAccount: probeAcct,
         (__bridge id)kSecAttrService: @"__igiso_probe_svc",
     });
 
-    NSString *teamID = nil;
-    if (defaultGroup.length > 0) {
-        NSRange dot = [defaultGroup rangeOfString:@"."];
-        if (dot.location != NSNotFound && dot.location > 0) {
-            teamID = [defaultGroup substringToIndex:dot.location];
-        }
+    if (!gCfgKeychain) {
+        return;
     }
 
-    // Step 2: Test if cert permits a per-install dedicated partition: <TeamID>.<RealBundleID>.iso.<InstallID>
-    BOOL partitionSupported = NO;
-    NSString *candidateGroup = nil;
-    if (teamID.length > 0 && gRealBundleID.length > 0 && gInstallID.length > 0) {
-        candidateGroup = [NSString stringWithFormat:@"%@.%@.iso.%@", teamID, gRealBundleID, gInstallID];
-        NSDictionary *partAdd = @{
-            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
-            (__bridge id)kSecAttrAccount: probeAcct,
-            (__bridge id)kSecAttrService: @"__igiso_part_test",
-            (__bridge id)kSecAttrAccessGroup: candidateGroup,
-            (__bridge id)kSecValueData: [@"1" dataUsingEncoding:NSUTF8StringEncoding],
-        };
-        OSStatus addSt = orig_SecItemAdd((__bridge CFDictionaryRef)partAdd, NULL);
-        if (addSt == errSecSuccess || addSt == errSecDuplicateItem) {
-            partitionSupported = YES;
-            orig_SecItemDelete((__bridge CFDictionaryRef)@{
-                (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
-                (__bridge id)kSecAttrAccount: probeAcct,
-                (__bridge id)kSecAttrService: @"__igiso_part_test",
-                (__bridge id)kSecAttrAccessGroup: candidateGroup,
-            });
-        }
-    }
+    pthread_mutex_lock(&gVaultLock);
+    ig_vaultLoadLocked();
+    pthread_mutex_unlock(&gVaultLock);
 
-    if (partitionSupported && candidateGroup.length > 0) {
-        gIsolatedAccessGroup = candidateGroup;
-        gKeychainMode = IGKeychainIsoModePartition;
-    } else {
-        gIsolatedAccessGroup = defaultGroup ?: @"";
-        gNamespacePrefix = [NSString stringWithFormat:@"IGISO_%@::", gInstallID];
-        gKeychainMode = IGKeychainIsoModePrefix;
-    }
-
-    // Step 3: Rebind ONLY the 4 SecItem functions (leave SecKeyCreateWithData/RandomKey untouched!)
     IGRebindSymbolGlobal((void *)orig_SecItemAdd, (void *)hook_SecItemAdd, ig_rebindFilter);
     IGRebindSymbolGlobal((void *)orig_SecItemCopyMatching, (void *)hook_SecItemCopyMatching, ig_rebindFilter);
     IGRebindSymbolGlobal((void *)orig_SecItemUpdate, (void *)hook_SecItemUpdate, ig_rebindFilter);
@@ -497,8 +600,7 @@ static void ig_configureKeychainIsolation(void) {
 @implementation NSUserDefaults (IGIsolatorSuite)
 
 - (nullable instancetype)igiso_initWithSuiteName:(nullable NSString *)suitename {
-    // ONLY redirect shared App Group suites ("group.*") so internal Instagram suites stay 100% intact
-    if (suitename.length > 0 && [suitename hasPrefix:@"group."] && ![suitename hasPrefix:@"group.com.apple."]) {
+    if (gCfgAppGroup && suitename.length > 0 && [suitename hasPrefix:@"group."] && ![suitename hasPrefix:@"group.com.apple."]) {
         NSString *privateSuite = [NSString stringWithFormat:@"local.%@.%@", gInstallID ?: @"iso", [suitename substringFromIndex:6]];
         return [self igiso_initWithSuiteName:privateSuite];
     }
@@ -507,7 +609,7 @@ static void ig_configureKeychainIsolation(void) {
 
 @end
 
-#pragma mark - Objective-C Runtime Swizzles (App Groups, CloudKit Sideload Fix, IDFV, Meta Keychain)
+#pragma mark - Objective-C Runtime Swizzles
 
 static void ig_swizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel) {
     if (!cls) return;
@@ -520,7 +622,8 @@ static void ig_swizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel) {
 
 static NSURL *(*orig_containerURLForAppGroup)(id, SEL, NSString *) = NULL;
 static NSURL *hook_containerURLForAppGroup(id self, SEL _cmd, NSString *groupIdentifier) {
-    if (groupIdentifier.length == 0 ||
+    if (!gCfgAppGroup ||
+        groupIdentifier.length == 0 ||
         [groupIdentifier hasPrefix:@"com.apple."] ||
         [groupIdentifier hasPrefix:@"group.com.apple."] ||
         [groupIdentifier hasPrefix:@"systemgroup.com.apple."]) {
@@ -548,10 +651,9 @@ static NSUUID *hook_deviceIDFV(id self, SEL _cmd) {
 static NSString *hook_metaAccessGroup(id self, SEL _cmd) {
     (void)self;
     (void)_cmd;
-    return gIsolatedAccessGroup;
+    return gDefaultAccessGroup ?: gRealBundleID ?: @"";
 }
 
-// Sideload CloudKit guard (from zxPluginsInject): prevents CloudKit entitlement failures during IG login
 static id hook_ckInitReturnNil(__attribute__((ns_consumed)) id self, SEL _cmd, id a) {
     (void)self; (void)_cmd; (void)a;
     return nil;
@@ -562,6 +664,7 @@ static id hook_ckReturnNil2(id self, SEL _cmd, id a, id b) {
 }
 
 static void ig_installCloudKitSideloadGuard(void) {
+    if (!gCfgCloudKit) return;
     Class ckContainer = objc_getClass("CKContainer");
     if (ckContainer) {
         SEL s1 = NSSelectorFromString(@"_setupWithContainerID:options:");
@@ -575,7 +678,7 @@ static void ig_installCloudKitSideloadGuard(void) {
 }
 
 static void ig_swizzleMetaKeychainClassesIfLoaded(void) {
-    if (gIsolatedAccessGroup.length == 0) return;
+    if (!gCfgKeychain || gDefaultAccessGroup.length == 0) return;
     static NSArray<NSString *> *kMetaClasses = nil;
     static NSMutableSet<NSString *> *swizzled = nil;
     static dispatch_once_t onceToken;
@@ -598,41 +701,38 @@ static void ig_swizzleMetaKeychainClassesIfLoaded(void) {
 }
 
 static void ig_installObjCSwizzles(void) {
-    // 1. NSFileManager App Groups -> private sandbox subfolder
-    Method mGroup = class_getInstanceMethod([NSFileManager class],
-                                            @selector(containerURLForSecurityApplicationGroupIdentifier:));
-    if (mGroup) {
-        orig_containerURLForAppGroup = (NSURL *(*)(id, SEL, NSString *))method_getImplementation(mGroup);
-        method_setImplementation(mGroup, (IMP)hook_containerURLForAppGroup);
+    if (gCfgAppGroup) {
+        Method mGroup = class_getInstanceMethod([NSFileManager class],
+                                                @selector(containerURLForSecurityApplicationGroupIdentifier:));
+        if (mGroup) {
+            orig_containerURLForAppGroup = (NSURL *(*)(id, SEL, NSString *))method_getImplementation(mGroup);
+            method_setImplementation(mGroup, (IMP)hook_containerURLForAppGroup);
+        }
+        ig_swizzleInstanceMethod([NSUserDefaults class], @selector(initWithSuiteName:), @selector(igiso_initWithSuiteName:));
     }
 
-    // 2. NSUserDefaults shared "group.*" suites -> private sandbox plist
-    ig_swizzleInstanceMethod([NSUserDefaults class], @selector(initWithSuiteName:), @selector(igiso_initWithSuiteName:));
-
-    // 3. Unique persistent IDFV per clone
-    Method mUIDeviceIDFV = class_getInstanceMethod([UIDevice class], @selector(identifierForVendor));
-    if (mUIDeviceIDFV) {
-        method_setImplementation(mUIDeviceIDFV, (IMP)hook_deviceIDFV);
-    }
-    Class lsWorkspace = objc_getClass("LSApplicationWorkspace");
-    if (lsWorkspace) {
-        Method mLSIDFV = class_getInstanceMethod(lsWorkspace, @selector(deviceIdentifierForVendor));
-        if (mLSIDFV) {
-            method_setImplementation(mLSIDFV, (IMP)hook_deviceIDFV);
+    if (gCfgIDFV) {
+        Method mUIDeviceIDFV = class_getInstanceMethod([UIDevice class], @selector(identifierForVendor));
+        if (mUIDeviceIDFV) {
+            method_setImplementation(mUIDeviceIDFV, (IMP)hook_deviceIDFV);
+        }
+        Class lsWorkspace = objc_getClass("LSApplicationWorkspace");
+        if (lsWorkspace) {
+            Method mLSIDFV = class_getInstanceMethod(lsWorkspace, @selector(deviceIdentifierForVendor));
+            if (mLSIDFV) {
+                method_setImplementation(mLSIDFV, (IMP)hook_deviceIDFV);
+            }
         }
     }
 
-    // 4. CloudKit sideload entitlement guard
     ig_installCloudKitSideloadGuard();
 
-    // 5. Pre-load InstagramAppCoreFramework so Meta Keychain classes are swizzled before main()
     NSString *coreFwPath = [[NSBundle mainBundle].bundlePath
                             stringByAppendingPathComponent:@"Frameworks/InstagramAppCoreFramework.framework/InstagramAppCoreFramework"];
     if ([[NSFileManager defaultManager] fileExistsAtPath:coreFwPath]) {
         dlopen(coreFwPath.UTF8String, RTLD_LAZY);
     }
 
-    // 6. Meta Keychain helper classes
     ig_swizzleMetaKeychainClassesIfLoaded();
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
                                                       object:nil
@@ -641,11 +741,13 @@ static void ig_installObjCSwizzles(void) {
         (void)note;
         ig_swizzleMetaKeychainClassesIfLoaded();
         ig_installCloudKitSideloadGuard();
-        Class lsLate = objc_getClass("LSApplicationWorkspace");
-        if (lsLate) {
-            Method mLate = class_getInstanceMethod(lsLate, @selector(deviceIdentifierForVendor));
-            if (mLate) {
-                method_setImplementation(mLate, (IMP)hook_deviceIDFV);
+        if (gCfgIDFV) {
+            Class lsLate = objc_getClass("LSApplicationWorkspace");
+            if (lsLate) {
+                Method mLate = class_getInstanceMethod(lsLate, @selector(deviceIdentifierForVendor));
+                if (mLate) {
+                    method_setImplementation(mLate, (IMP)hook_deviceIDFV);
+                }
             }
         }
     }];
@@ -659,6 +761,7 @@ static void ig_installObjCSwizzles(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         @autoreleasepool {
+            ig_loadConfig();
             gRealBundleID = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown.bundle";
             gInstallID = ig_loadOrCreateInstallID();
             gIsolatedIDFV = ig_loadOrCreateIDFV();
@@ -670,7 +773,7 @@ static void ig_installObjCSwizzles(void) {
 
             ig_configureKeychainIsolation();
             ig_installObjCSwizzles();
-            gIsoActive = YES;
+            gIsoActive = (gCfgKeychain || gCfgAppGroup || gCfgIDFV || gCfgCloudKit);
         }
     });
 }
@@ -678,28 +781,33 @@ static void ig_installObjCSwizzles(void) {
 + (BOOL)isActive { return gIsoActive; }
 + (NSString *)installId { return gInstallID ?: @""; }
 + (NSString *)bundleId { return gRealBundleID ?: @""; }
-
-+ (NSString *)keychainModeLabel {
-    switch (gKeychainMode) {
-        case IGKeychainIsoModePartition: return @"Partition";
-        case IGKeychainIsoModePrefix:    return @"Prefix";
-        default:                         return @"Off";
-    }
-}
-
-+ (NSString *)isolatedAccessGroup { return gIsolatedAccessGroup ?: @""; }
++ (NSString *)keychainModeLabel { return gCfgKeychain ? @"SandboxVault" : @"OFF"; }
++ (NSString *)isolatedAccessGroup { return gDefaultAccessGroup ?: @""; }
 + (NSString *)isolatedIDFVString { return gIsolatedIDFV.UUIDString ?: @""; }
 + (NSUInteger)patchedKeychainSlots { return (NSUInteger)IGRebindGetPatchedSlotCount(); }
 
-+ (NSString *)shortStatusSummary {
-    NSString *idfvShort = gIsolatedIDFV.UUIDString.length >= 8
-        ? [gIsolatedIDFV.UUIDString substringToIndex:8]
-        : (gIsolatedIDFV.UUIDString ?: @"-");
-    return [NSString stringWithFormat:@"Изоляция: %@ | ID: %@ | IDFV: %@ | Hooks: %lu",
-            [self keychainModeLabel],
-            [self installId],
-            idfvShort,
-            (unsigned long)[self patchedKeychainSlots]];
++ (NSString *)secTelemetrySummary {
+    NSUInteger vaultCount = 0;
+    pthread_mutex_lock(&gVaultLock);
+    vaultCount = gVaultItems ? gVaultItems.count : 0;
+    pthread_mutex_unlock(&gVaultLock);
+
+    return [NSString stringWithFormat:@"AG: %@\nVault: %lu items | Sec A:%u C:%u U:%u D:%u",
+            gDefaultAccessGroup.length > 0 ? gDefaultAccessGroup : @"(none)",
+            (unsigned long)vaultCount,
+            gCntAdd, gCntCopy, gCntUpd, gCntDel];
 }
+
++ (BOOL)isKeychainEnabled { return gCfgKeychain; }
++ (void)setKeychainEnabled:(BOOL)enabled { gCfgKeychain = enabled; ig_saveConfig(); }
+
++ (BOOL)isAppGroupEnabled { return gCfgAppGroup; }
++ (void)setAppGroupEnabled:(BOOL)enabled { gCfgAppGroup = enabled; ig_saveConfig(); }
+
++ (BOOL)isIDFVEnabled { return gCfgIDFV; }
++ (void)setIDFVEnabled:(BOOL)enabled { gCfgIDFV = enabled; ig_saveConfig(); }
+
++ (BOOL)isCloudKitGuardEnabled { return gCfgCloudKit; }
++ (void)setCloudKitGuardEnabled:(BOOL)enabled { gCfgCloudKit = enabled; ig_saveConfig(); }
 
 @end
