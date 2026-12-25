@@ -1,0 +1,62 @@
+name: Build IGFarm & IGIsolator Dylibs (iOS arm64)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios-dylibs:
+    name: Build IGFarm.dylib & IGIsolator.dylib (arm64)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang, LLD, Theos iOS SDK & Procursus ldid
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld zip xz-utils
+          mkdir -p /tmp/ios-toolchain/sdk
+          gh release download --repo theos/sdks -p 'iPhoneOS16.5.sdk.tar.xz' -D /tmp/ios-toolchain --clobber
+          tar -xf /tmp/ios-toolchain/iPhoneOS16.5.sdk.tar.xz -C /tmp/ios-toolchain/sdk
+          gh release download --repo ProcursusTeam/ldid -p 'ldid_linux_x86_64' -D /tmp/ios-toolchain --clobber
+          chmod +x /tmp/ios-toolchain/ldid_linux_x86_64
+
+      - name: Compile arm64 dylibs
+        run: |
+          chmod +x scripts/build_linux_ios.sh
+          ./scripts/build_linux_ios.sh build
+
+      - name: Generate checksums
+        run: |
+          cd build
+          sha256sum IGFarm.dylib IGIsolator.dylib > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: IGFarm-iOS-Dylibs
+          path: |
+            build/IGFarm.dylib
+            build/IGIsolator.dylib
+            build/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build/IGFarm.dylib
+            build/IGIsolator.dylib
+            build/SHA256SUMS.txt
+          generate_release_notes: true
