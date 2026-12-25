@@ -295,6 +295,59 @@ static ACActionItem *ACMakeTap(CGFloat x, CGFloat y, NSTimeInterval dur, NSTimeI
     return item;
 }
 
+static ACPreset *ACBuildWarmupFullReelsFeedPreset(void) {
+    ACPreset *p = [ACPreset defaultPresetWithName:@"Warmup Full (Reels+Feed)"];
+    p.executionMode = ACExecutionModeSequential;
+    p.globalInterval = 1.5;
+    p.timeJitterPercent = 0.45;
+    p.positionJitterRadius = 10.0;
+    p.maxCycles = 1;
+    p.maxDurationSeconds = 0.0;
+    p.showClickRipple = YES;
+    [p.actions addObjectsFromArray:@[
+        // 1. Open Reels tab (iPhone 12 tab #2)
+        ACMakeTap(0.30, 0.93, 0.04, 4.5),
+        // 2. Scroll ~13 Reels with 2 double-tap likes
+        ACMakeSwipe(0.52, 0.76, 0.49, 0.24, 0.28, 6.2),
+        ACMakeSwipe(0.46, 0.73, 0.51, 0.26, 0.34, 11.4),
+        ACMakeSwipe(0.56, 0.78, 0.53, 0.22, 0.24, 3.3),
+        ACMakeSwipe(0.48, 0.75, 0.45, 0.27, 0.31, 5.8),
+        ACMakeTap(0.48, 0.46, 0.035, 0.08),
+        ACMakeTap(0.48, 0.46, 0.035, 2.8),
+        ACMakeSwipe(0.54, 0.77, 0.50, 0.23, 0.33, 13.8),
+        ACMakeSwipe(0.45, 0.74, 0.48, 0.25, 0.25, 3.1),
+        ACMakeSwipe(0.57, 0.76, 0.52, 0.24, 0.30, 7.5),
+        ACMakeSwipe(0.47, 0.72, 0.44, 0.26, 0.36, 4.4),
+        ACMakeSwipe(0.53, 0.75, 0.50, 0.22, 0.29, 7.2),
+        ACMakeTap(0.53, 0.43, 0.035, 0.08),
+        ACMakeTap(0.53, 0.43, 0.035, 3.0),
+        ACMakeSwipe(0.49, 0.78, 0.54, 0.25, 0.26, 9.8),
+        ACMakeSwipe(0.55, 0.74, 0.51, 0.23, 0.34, 3.6),
+        ACMakeSwipe(0.46, 0.76, 0.49, 0.27, 0.31, 8.5),
+        // 3. Switch to Home Feed tab (iPhone 12 tab #1)
+        ACMakeTap(0.10, 0.93, 0.04, 3.5),
+        // 4. Smoothly scroll ~15 feed posts (no taps)
+        ACMakeSwipe(0.51, 0.77, 0.49, 0.24, 0.40, 2.6),
+        ACMakeSwipe(0.47, 0.75, 0.50, 0.26, 0.44, 5.2),
+        ACMakeSwipe(0.54, 0.78, 0.52, 0.23, 0.36, 3.8),
+        ACMakeSwipe(0.49, 0.74, 0.46, 0.27, 0.42, 7.4),
+        ACMakeSwipe(0.53, 0.76, 0.51, 0.25, 0.38, 2.9),
+        ACMakeSwipe(0.46, 0.77, 0.48, 0.22, 0.45, 4.6),
+        ACMakeSwipe(0.55, 0.75, 0.52, 0.26, 0.39, 8.2),
+        ACMakeSwipe(0.48, 0.76, 0.45, 0.24, 0.41, 3.3),
+        ACMakeSwipe(0.52, 0.78, 0.50, 0.25, 0.37, 5.8),
+        ACMakeSwipe(0.47, 0.74, 0.49, 0.27, 0.43, 2.7),
+        ACMakeSwipe(0.54, 0.76, 0.51, 0.23, 0.40, 6.5),
+        ACMakeSwipe(0.49, 0.77, 0.47, 0.25, 0.38, 4.1),
+        ACMakeSwipe(0.53, 0.75, 0.50, 0.24, 0.44, 9.0),
+        ACMakeSwipe(0.46, 0.76, 0.48, 0.26, 0.36, 3.5),
+        ACMakeSwipe(0.51, 0.74, 0.49, 0.23, 0.42, 4.8),
+        // 5. Open Search tab (iPhone 12 tab #4) and auto-stop
+        ACMakeTap(0.70, 0.93, 0.04, 1.0),
+    ]];
+    return p;
+}
+
 static ACPreset *ACBuildReelsWarmupMixPreset(void) {
     ACPreset *p = [ACPreset defaultPresetWithName:@"Reels Warmup Mix 10m"];
     p.executionMode = ACExecutionModeSequential;
@@ -371,11 +424,13 @@ static ACPreset *ACBuildReelsScrollOnlyPreset(void) {
     }
 
     if (self.presets.count == 0) {
+        ACPreset *fullPreset = ACBuildWarmupFullReelsFeedPreset();
         ACPreset *mixPreset = ACBuildReelsWarmupMixPreset();
         ACPreset *scrollPreset = ACBuildReelsScrollOnlyPreset();
+        [self.presets addObject:fullPreset];
         [self.presets addObject:mixPreset];
         [self.presets addObject:scrollPreset];
-        self.activePresetId = mixPreset.presetId;
+        self.activePresetId = fullPreset.presetId;
         [self save];
     } else if (![self presetWithId:self.activePresetId]) {
         self.activePresetId = self.presets.firstObject.presetId;
@@ -440,7 +495,7 @@ static ACPreset *ACBuildReelsScrollOnlyPreset(void) {
     ACPreset *found = [self presetWithId:self.activePresetId];
     if (found) return found;
     if (self.presets.count == 0) {
-        ACPreset *p = ACBuildReelsWarmupMixPreset();
+        ACPreset *p = ACBuildWarmupFullReelsFeedPreset();
         [self.presets addObject:p];
         self.activePresetId = p.presetId;
     }

@@ -590,7 +590,7 @@
         btnRow.spacing = 6.0;
         btnRow.distribution = UIStackViewDistributionFillEqually;
 
-        UIButton *useBtn = [self makePillButton:isActive ? @"Активна" : @"Выбрать"
+        UIButton *useBtn = [self makePillButton:isActive ? @"Вкл" : @"Взять"
                                         bgColor:isActive ? [[UIColor whiteColor] colorWithAlphaComponent:0.12] : [UIColor colorWithRed:0.0 green:0.55 blue:0.85 alpha:0.9]
                                          target:self action:@selector(selectPresetTapped:)];
         useBtn.tag = (NSInteger)i;
@@ -602,7 +602,7 @@
         UIButton *dupBtn = [self makePillButton:@"Копия" bgColor:[[UIColor whiteColor] colorWithAlphaComponent:0.14] target:self action:@selector(duplicatePresetTapped:)];
         dupBtn.tag = (NSInteger)i;
 
-        UIButton *delBtn = [self makePillButton:@"Удалить" bgColor:[UIColor colorWithRed:0.85 green:0.22 blue:0.22 alpha:0.8] target:self action:@selector(deletePresetTapped:)];
+        UIButton *delBtn = [self makePillButton:@"Удал." bgColor:[UIColor colorWithRed:0.85 green:0.22 blue:0.22 alpha:0.8] target:self action:@selector(deletePresetTapped:)];
         delBtn.tag = (NSInteger)i;
         delBtn.enabled = (store.presets.count > 1);
         delBtn.alpha = (store.presets.count > 1) ? 1.0 : 0.35;
