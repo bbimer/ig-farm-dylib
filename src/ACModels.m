@@ -4,6 +4,7 @@
 //
 
 #import "ACModels.h"
+#import "IGIsolator.h"
 #import <UIKit/UIKit.h>
 
 static inline CGFloat ACClamp(CGFloat v, CGFloat minV, CGFloat maxV) {
@@ -251,7 +252,10 @@ static inline CGFloat ACClamp(CGFloat v, CGFloat minV, CGFloat maxV) {
 }
 
 - (NSString *)bundleKeySuffix {
-    NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
+    NSString *bundleID = [IGIsolator bundleId];
+    if (bundleID.length == 0) {
+        bundleID = [[NSBundle mainBundle] bundleIdentifier];
+    }
     return bundleID.length > 0 ? bundleID : @"unknown_app";
 }
 

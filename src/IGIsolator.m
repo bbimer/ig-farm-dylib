@@ -23,14 +23,16 @@ typedef NS_ENUM(NSInteger, IGKeychainIsoMode) {
 
 static BOOL gIsoActive = NO;
 static IGKeychainIsoMode gKeychainMode = IGKeychainIsoModeNone;
-static NSString *gBundleID = nil;
+static NSString *gRealBundleID = nil;
+static NSString *gSpoofedBundleID = nil; // @"com.burbn.instagram" when running as a cloned IG bundle
 static NSString *gInstallID = nil;
 static NSString *gIsolatedAccessGroup = nil;
 static NSString *gNamespacePrefix = nil;
 static NSString *gIsolatedGroupsRootPath = nil;
 static NSUUID *gIsolatedIDFV = nil;
+static NSDictionary *gSpoofedInfoDict = nil;
 
-// Canonical Security.framework pointers resolved via dlsym
+// Canonical system pointers resolved via dlsym
 static OSStatus (*orig_SecItemAdd)(CFDictionaryRef attributes, CFTypeRef *result) = NULL;
 static OSStatus (*orig_SecItemCopyMatching)(CFDictionaryRef query, CFTypeRef *result) = NULL;
 static OSStatus (*orig_SecItemUpdate)(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) = NULL;
@@ -38,6 +40,7 @@ static OSStatus (*orig_SecItemDelete)(CFDictionaryRef query) = NULL;
 static SecKeyRef (*orig_SecKeyCreateRandomKey)(CFDictionaryRef parameters, CFErrorRef *error) = NULL;
 static SecKeyRef (*orig_SecKeyCreateWithData)(CFDataRef keyData, CFDictionaryRef parameters, CFErrorRef *error) = NULL;
 static OSStatus (*orig_SecKeyGeneratePair)(CFDictionaryRef parameters, SecKeyRef *publicKey, SecKeyRef *privateKey) = NULL;
+static CFStringRef (*orig_CFBundleGetIdentifier)(CFBundleRef bundle) = NULL;
 
 #pragma mark - Persistent Per-Install Identity Helpers
 
@@ -100,7 +103,7 @@ static NSString *ig_sanitizePathComponent(NSString *raw) {
     return out.length > 0 ? out : @"default";
 }
 
-#pragma mark - Keychain Query Isolation Helpers
+#pragma mark - Image Filter
 
 static BOOL ig_isAppleSystemImage(const char *imagePath) {
     if (!imagePath) return YES;
@@ -115,10 +118,11 @@ static bool ig_rebindFilter(const struct mach_header_64 *header, const char *ima
     return !ig_isAppleSystemImage(imagePath);
 }
 
+#pragma mark - Keychain Query Isolation Helpers
+
 static BOOL ig_shouldIsolateSecClass(NSDictionary *dict) {
     id secClass = dict[(__bridge id)kSecClass];
     if (!secClass) {
-        // Queries using persistent ref or implicit class: still allow access-group override if not identity/cert
         return YES;
     }
     if ([secClass isEqual:(__bridge id)kSecClassCertificate] ||
@@ -270,7 +274,7 @@ static NSDictionary *ig_unprefixReturnedDict(NSDictionary *item) {
     return clean;
 }
 
-#pragma mark - Hooked Security.framework Functions
+#pragma mark - Hooked Security.framework & CoreFoundation Functions
 
 static OSStatus hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
     if (!orig_SecItemAdd) return errSecUnimplemented;
@@ -300,7 +304,6 @@ static OSStatus hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *resul
         return orig_SecItemCopyMatching(query, result);
     }
 
-    // In Prefix fallback mode, wildcard queries without service/server/tag must filter out foreign clones.
     BOOL needsPostFilter = NO;
     BOOL origWantedAttrs = NO;
     BOOL origWantedAll = NO;
@@ -392,7 +395,6 @@ static OSStatus hook_SecItemDelete(CFDictionaryRef query) {
         return orig_SecItemDelete(query);
     }
 
-    // In Prefix fallback mode, prevent wildcard SecItemDelete from wiping other clones' items!
     if (gKeychainMode == IGKeychainIsoModePrefix) {
         NSDictionary *origDict = (__bridge NSDictionary *)query;
         BOOL hasFilterAttr = (origDict[(__bridge id)kSecAttrService] != nil ||
@@ -480,6 +482,13 @@ static OSStatus hook_SecKeyGeneratePair(CFDictionaryRef parameters, SecKeyRef *p
 }
 #pragma clang diagnostic pop
 
+static CFStringRef hook_CFBundleGetIdentifier(CFBundleRef bundle) {
+    if (gSpoofedBundleID.length > 0 && bundle != NULL && bundle == CFBundleGetMainBundle()) {
+        return (__bridge CFStringRef)gSpoofedBundleID;
+    }
+    return orig_CFBundleGetIdentifier ? orig_CFBundleGetIdentifier(bundle) : NULL;
+}
+
 #pragma mark - Keychain Partition Discovery
 
 static void ig_configureKeychainIsolation(void) {
@@ -525,7 +534,6 @@ static void ig_configureKeychainIsolation(void) {
         CFRelease(probeResult);
     }
 
-    // Clean up probe item
     orig_SecItemDelete((__bridge CFDictionaryRef)@{
         (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
         (__bridge id)kSecAttrAccount: probeAcct,
@@ -540,11 +548,11 @@ static void ig_configureKeychainIsolation(void) {
         }
     }
 
-    // Step 2: Test if cert permits a per-install dedicated partition: <TeamID>.<BundleID>.iso.<InstallID>
+    // Step 2: Test if cert permits a per-install dedicated partition: <TeamID>.<RealBundleID>.iso.<InstallID>
     BOOL partitionSupported = NO;
     NSString *candidateGroup = nil;
-    if (teamID.length > 0 && gBundleID.length > 0 && gInstallID.length > 0) {
-        candidateGroup = [NSString stringWithFormat:@"%@.%@.iso.%@", teamID, gBundleID, gInstallID];
+    if (teamID.length > 0 && gRealBundleID.length > 0 && gInstallID.length > 0) {
+        candidateGroup = [NSString stringWithFormat:@"%@.%@.iso.%@", teamID, gRealBundleID, gInstallID];
         NSDictionary *partAdd = @{
             (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
             (__bridge id)kSecAttrAccount: probeAcct,
@@ -589,7 +597,71 @@ static void ig_configureKeychainIsolation(void) {
     }
 }
 
-#pragma mark - Objective-C Runtime Swizzles (App Groups, UserDefaults, IDFV, Meta Keychain Wrappers)
+#pragma mark - ARC-Safe Swizzle Categories
+
+@interface NSUserDefaults (IGIsolatorSuite)
+- (nullable instancetype)igiso_initWithSuiteName:(nullable NSString *)suitename __attribute__((objc_method_family(init)));
+@end
+
+@implementation NSUserDefaults (IGIsolatorSuite)
+
+- (nullable instancetype)igiso_initWithSuiteName:(nullable NSString *)suitename {
+    if (suitename.length == 0 ||
+        [suitename isEqualToString:gRealBundleID] ||
+        [suitename hasPrefix:@"com.apple."] ||
+        [suitename hasPrefix:@"Apple"] ||
+        [suitename isEqualToString:@"NSGlobalDomain"]) {
+        return [self igiso_initWithSuiteName:suitename];
+    }
+    // Redirect shared App Group / hardcoded IG suites to this clone's native sandboxed standard domain
+    return [self igiso_initWithSuiteName:nil];
+}
+
+@end
+
+@interface NSBundle (IGIsolatorSpoof)
+- (nullable NSString *)igiso_bundleIdentifier;
+- (nullable id)igiso_objectForInfoDictionaryKey:(NSString *)key;
+- (NSDictionary<NSString *, id> *)igiso_infoDictionary;
+@end
+
+@implementation NSBundle (IGIsolatorSpoof)
+
+- (nullable NSString *)igiso_bundleIdentifier {
+    if (gSpoofedBundleID.length > 0 && self == [NSBundle mainBundle]) {
+        return gSpoofedBundleID;
+    }
+    return [self igiso_bundleIdentifier];
+}
+
+- (nullable id)igiso_objectForInfoDictionaryKey:(NSString *)key {
+    if (gSpoofedBundleID.length > 0 && self == [NSBundle mainBundle] && [key isEqualToString:@"CFBundleIdentifier"]) {
+        return gSpoofedBundleID;
+    }
+    return [self igiso_objectForInfoDictionaryKey:key];
+}
+
+- (NSDictionary<NSString *, id> *)igiso_infoDictionary {
+    if (gSpoofedBundleID.length > 0 && self == [NSBundle mainBundle]) {
+        if (gSpoofedInfoDict) {
+            return gSpoofedInfoDict;
+        }
+    }
+    return [self igiso_infoDictionary];
+}
+
+@end
+
+#pragma mark - Objective-C Runtime Swizzles
+
+static void ig_swizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel) {
+    if (!cls) return;
+    Method m1 = class_getInstanceMethod(cls, origSel);
+    Method m2 = class_getInstanceMethod(cls, swizSel);
+    if (m1 && m2) {
+        method_exchangeImplementations(m1, m2);
+    }
+}
 
 static NSURL *(*orig_containerURLForAppGroup)(id, SEL, NSString *) = NULL;
 static NSURL *hook_containerURLForAppGroup(id self, SEL _cmd, NSString *groupIdentifier) {
@@ -610,22 +682,6 @@ static NSURL *hook_containerURLForAppGroup(id self, SEL _cmd, NSString *groupIde
       withIntermediateDirectories:YES attributes:nil error:nil];
     }
     return [NSURL fileURLWithPath:dirPath isDirectory:YES];
-}
-
-static id (*orig_userDefaultsInitWithSuite)(id, SEL, NSString *) = NULL;
-static id hook_userDefaultsInitWithSuite(id self, SEL _cmd, NSString *suitename) {
-    if (!orig_userDefaultsInitWithSuite) return nil;
-    if (suitename.length == 0 ||
-        [suitename isEqualToString:gBundleID] ||
-        [suitename hasPrefix:@"com.apple."] ||
-        [suitename hasPrefix:@"Apple"] ||
-        [suitename isEqualToString:@"NSGlobalDomain"] ||
-        [suitename hasPrefix:@"igiso."]) {
-        return orig_userDefaultsInitWithSuite(self, _cmd, suitename);
-    }
-
-    NSString *isolatedSuite = [NSString stringWithFormat:@"igiso.%@.%@", gInstallID, suitename];
-    return orig_userDefaultsInitWithSuite(self, _cmd, isolatedSuite);
 }
 
 static NSUUID *hook_deviceIDFV(id self, SEL _cmd) {
@@ -664,7 +720,29 @@ static void ig_swizzleMetaKeychainClassesIfLoaded(void) {
 }
 
 static void ig_installObjCSwizzles(void) {
-    // 1. NSFileManager App Groups -> private sandbox subfolder
+    // 1. Spoof cloned Instagram Bundle ID back to com.burbn.instagram for Meta Bloks/Auth APIs
+    if (gRealBundleID.length > 0 &&
+        [gRealBundleID hasPrefix:@"com.burbn.instagram"] &&
+        ![gRealBundleID isEqualToString:@"com.burbn.instagram"]) {
+        gSpoofedBundleID = @"com.burbn.instagram";
+        NSDictionary *origInfo = [[NSBundle mainBundle] infoDictionary];
+        if (origInfo) {
+            NSMutableDictionary *mut = [origInfo mutableCopy];
+            mut[@"CFBundleIdentifier"] = gSpoofedBundleID;
+            gSpoofedInfoDict = [mut copy];
+        }
+
+        ig_swizzleInstanceMethod([NSBundle class], @selector(bundleIdentifier), @selector(igiso_bundleIdentifier));
+        ig_swizzleInstanceMethod([NSBundle class], @selector(objectForInfoDictionaryKey:), @selector(igiso_objectForInfoDictionaryKey:));
+        ig_swizzleInstanceMethod([NSBundle class], @selector(infoDictionary), @selector(igiso_infoDictionary));
+
+        orig_CFBundleGetIdentifier = (CFStringRef (*)(CFBundleRef))dlsym(RTLD_DEFAULT, "CFBundleGetIdentifier");
+        if (orig_CFBundleGetIdentifier) {
+            IGRebindSymbolGlobal((void *)orig_CFBundleGetIdentifier, (void *)hook_CFBundleGetIdentifier, ig_rebindFilter);
+        }
+    }
+
+    // 2. NSFileManager App Groups -> private sandbox subfolder
     Method mGroup = class_getInstanceMethod([NSFileManager class],
                                             @selector(containerURLForSecurityApplicationGroupIdentifier:));
     if (mGroup) {
@@ -672,14 +750,10 @@ static void ig_installObjCSwizzles(void) {
         method_setImplementation(mGroup, (IMP)hook_containerURLForAppGroup);
     }
 
-    // 2. NSUserDefaults shared suites -> isolated per-install suite plist
-    Method mSuite = class_getInstanceMethod([NSUserDefaults class], @selector(initWithSuiteName:));
-    if (mSuite) {
-        orig_userDefaultsInitWithSuite = (id (*)(id, SEL, NSString *))method_getImplementation(mSuite);
-        method_setImplementation(mSuite, (IMP)hook_userDefaultsInitWithSuite);
-    }
+    // 3. NSUserDefaults shared suites -> ARC-safe redirect to clone's own sandboxed standard domain
+    ig_swizzleInstanceMethod([NSUserDefaults class], @selector(initWithSuiteName:), @selector(igiso_initWithSuiteName:));
 
-    // 3. Unique persistent IDFV per clone
+    // 4. Unique persistent IDFV per clone
     Method mUIDeviceIDFV = class_getInstanceMethod([UIDevice class], @selector(identifierForVendor));
     if (mUIDeviceIDFV) {
         method_setImplementation(mUIDeviceIDFV, (IMP)hook_deviceIDFV);
@@ -692,7 +766,14 @@ static void ig_installObjCSwizzles(void) {
         }
     }
 
-    // 4. Meta Keychain helper classes (both immediately and after dynamic framework load)
+    // 5. Pre-load InstagramAppCoreFramework AFTER swizzles are active so Meta Keychain classes are hooked before main()
+    NSString *coreFwPath = [[NSBundle mainBundle].bundlePath
+                            stringByAppendingPathComponent:@"Frameworks/InstagramAppCoreFramework.framework/InstagramAppCoreFramework"];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:coreFwPath]) {
+        dlopen(coreFwPath.UTF8String, RTLD_LAZY);
+    }
+
+    // 6. Meta Keychain helper classes
     ig_swizzleMetaKeychainClassesIfLoaded();
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
                                                       object:nil
@@ -718,7 +799,8 @@ static void ig_installObjCSwizzles(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         @autoreleasepool {
-            gBundleID = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown.bundle";
+            // Capture real bundle ID BEFORE any NSBundle spoof is installed
+            gRealBundleID = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown.bundle";
             gInstallID = ig_loadOrCreateInstallID();
             gIsolatedIDFV = ig_loadOrCreateIDFV();
             gIsolatedGroupsRootPath = [ig_isolatorSupportDir() stringByAppendingPathComponent:@"Groups"];
@@ -736,7 +818,8 @@ static void ig_installObjCSwizzles(void) {
 
 + (BOOL)isActive { return gIsoActive; }
 + (NSString *)installId { return gInstallID ?: @""; }
-+ (NSString *)bundleId { return gBundleID ?: @""; }
++ (NSString *)bundleId { return gRealBundleID ?: @""; }
++ (BOOL)isBundleIdSpoofed { return gSpoofedBundleID.length > 0; }
 
 + (NSString *)keychainModeLabel {
     switch (gKeychainMode) {

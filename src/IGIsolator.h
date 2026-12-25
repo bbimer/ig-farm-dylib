@@ -20,6 +20,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)isActive;
 + (NSString *)installId;
 + (NSString *)bundleId;
++ (BOOL)isBundleIdSpoofed;
 + (NSString *)keychainModeLabel;
 + (NSString *)isolatedAccessGroup;
 + (NSString *)isolatedIDFVString;
