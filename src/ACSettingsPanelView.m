@@ -508,9 +508,8 @@
     NSString *idfvShort = [IGIsolator isolatedIDFVString].length >= 13
         ? [[IGIsolator isolatedIDFVString] substringToIndex:13]
         : [IGIsolator isolatedIDFVString];
-    isoMeta.text = [NSString stringWithFormat:@"Bundle: %@%@\nInstall ID: %@ | Hooks: %lu\nIDFV: %@...",
+    isoMeta.text = [NSString stringWithFormat:@"Bundle: %@\nInstall ID: %@ | Hooks: %lu\nIDFV: %@...",
                     [IGIsolator bundleId],
-                    [IGIsolator isBundleIdSpoofed] ? @" (spoof: OK)" : @"",
                     [IGIsolator installId],
                     (unsigned long)[IGIsolator patchedKeychainSlots],
                     idfvShort];
