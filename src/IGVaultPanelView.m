@@ -413,6 +413,11 @@ static const CGFloat kStripHeight = 44.0;
 
     if (visible) {
         [self reloadAllData];
+        IGVaultStore *store = [IGVaultStore sharedStore];
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (store.isConfigured && !store.isSyncing && (now - store.lastSyncTimestamp) > 15.0) {
+            [store syncWithCompletion:nil];
+        }
         __weak typeof(self) weakSelf = self;
         self.totpTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
             (void)t;
@@ -498,27 +503,21 @@ static const CGFloat kStripHeight = 44.0;
 
 - (void)presentAlert:(UIAlertController *)alert {
     if (!self.presenterViewController) return;
-    UIWindow *previousKey = nil;
-    UIWindow *overlayWin = self.window;
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if ([scene isKindOfClass:[UIWindowScene class]]) {
-            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-                if (w.isKeyWindow && w != overlayWin) {
-                    previousKey = w;
-                    break;
-                }
-            }
-        }
+    if (self.presenterViewController.presentedViewController) {
+        return;
     }
-    [overlayWin makeKeyWindow];
-    // Wrap dismissal restoration via objc associated or simple helper? We restore key inside caller handlers,
-    // and also support popover source on iPad.
+    // Only take key window when alert actually contains text fields needing keyboard input;
+    // pure ActionSheets leave Instagram's active text input & keyboard untouched.
+    if (alert.textFields.count > 0) {
+        [self.window makeKeyWindow];
+    }
     if (alert.popoverPresentationController) {
-        alert.popoverPresentationController.sourceView = self;
-        alert.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds), 1, 1);
+        UIView *src = (!self.hidden && self.window) ? self : self.presenterViewController.view;
+        alert.popoverPresentationController.sourceView = src;
+        alert.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(src.bounds), CGRectGetMidY(src.bounds), 1, 1);
+        alert.popoverPresentationController.permittedArrowDirections = 0;
     }
     [self.presenterViewController presentViewController:alert animated:YES completion:nil];
-    (void)previousKey;
 }
 
 - (void)restoreHostKeyWindow {

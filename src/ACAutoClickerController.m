@@ -164,6 +164,10 @@
                                              selector:@selector(handleAppDidEnterBackground)
                                                  name:UIApplicationDidEnterBackgroundNotification
                                                object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleAppDidBecomeActive)
+                                                 name:UIApplicationDidBecomeActiveNotification
+                                               object:nil];
 
     // Initial render
     [self rebuildMarkers];
@@ -608,6 +612,14 @@
     }
     if ([ACTouchEngine sharedEngine].isRunning) {
         [[ACTouchEngine sharedEngine] stopWithReason:@"Свернуто в фон - автостоп"];
+    }
+}
+
+- (void)handleAppDidBecomeActive {
+    IGVaultStore *store = [IGVaultStore sharedStore];
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (store.isConfigured && !store.isSyncing && (now - store.lastSyncTimestamp) > 20.0) {
+        [store syncWithCompletion:nil];
     }
 }
 
