@@ -9,6 +9,8 @@
 #import "ACTouchRecorder.h"
 #import "ACOverlayViews.h"
 #import "ACSettingsPanelView.h"
+#import "IGVaultStore.h"
+#import "IGVaultPanelView.h"
 
 @interface ACAutoClickerController ()
 
@@ -17,6 +19,8 @@
 @property (nonatomic, strong, nullable) UIView *markersContainerView;
 @property (nonatomic, strong, nullable) ACFloatingControlBar *controlBar;
 @property (nonatomic, strong, nullable) ACSettingsPanelView *settingsPanel;
+@property (nonatomic, strong, nullable) IGVaultPanelView *vaultPanel;
+@property (nonatomic, strong, nullable) IGVaultQuickStripView *vaultQuickStrip;
 
 @property (nonatomic, strong) NSMutableArray<ACMarkerView *> *markerViews;
 @property (nonatomic, assign) BOOL markersHidden;
@@ -120,10 +124,21 @@
     self.settingsPanel.presenterViewController = self.overlayWindow.overlayRootVC;
     [rootView addSubview:self.settingsPanel];
 
+    // 3b. Account, 2FA & Content Vault Manager panel + compact Quick-Strip (hidden initially)
+    self.vaultPanel = [[IGVaultPanelView alloc] initWithFrame:CGRectZero];
+    [self.vaultPanel layoutForContainerSize:size];
+    self.vaultPanel.hidden = YES;
+    self.vaultPanel.presenterViewController = self.overlayWindow.overlayRootVC;
+    [rootView addSubview:self.vaultPanel];
+
+    self.vaultQuickStrip = [[IGVaultQuickStripView alloc] initWithFrame:CGRectMake(10.0, 52.0, MIN(size.width - 20.0, 356.0), 44.0)];
+    self.vaultQuickStrip.hidden = YES;
+    [rootView addSubview:self.vaultQuickStrip];
+
     // 4. Collapsible floating control bar
     CGFloat barX = MAX(10.0, size.width - 60.0);
-    CGFloat barY = MAX(80.0, (size.height - 310.0) * 0.5);
-    self.controlBar = [[ACFloatingControlBar alloc] initWithFrame:CGRectMake(barX, barY, 48.0, 310.0)];
+    CGFloat barY = MAX(80.0, (size.height - 344.0) * 0.5);
+    self.controlBar = [[ACFloatingControlBar alloc] initWithFrame:CGRectMake(barX, barY, 48.0, 344.0)];
     self.controlBar.markersHidden = self.markersHidden;
     [rootView addSubview:self.controlBar];
 
@@ -153,6 +168,13 @@
     // Initial render
     [self rebuildMarkers];
     [self.settingsPanel reloadAllData];
+
+    // Silent background sync with acc-vault-bot VPS if configured
+    if ([IGVaultStore sharedStore].isConfigured) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [[IGVaultStore sharedStore] syncWithCompletion:nil];
+        });
+    }
 }
 
 - (void)bindCallbacks {
@@ -170,11 +192,47 @@
     self.controlBar.onAddSwipe = ^{
         [weakSelf addSwipeActionOnScreen];
     };
+    self.controlBar.onToggleVault = ^{
+        [weakSelf toggleVaultPanel];
+    };
     self.controlBar.onToggleSettings = ^{
         [weakSelf toggleSettingsPanel];
     };
     self.controlBar.onToggleMarkersVisibility = ^{
         [weakSelf toggleMarkersVisibility];
+    };
+
+    self.vaultPanel.onShowToast = ^(NSString *msg) {
+        [weakSelf showToast:msg];
+    };
+    self.vaultPanel.onCloseRequested = ^{
+        [weakSelf.vaultPanel setPanelVisible:NO];
+    };
+    self.vaultPanel.onQuickStripRequested = ^{
+        [weakSelf.vaultPanel setPanelVisible:NO];
+        UIView *root = weakSelf.overlayWindow.overlayRootVC.view;
+        [weakSelf.vaultQuickStrip setActiveVisible:YES inContainerBounds:root.bounds];
+        [weakSelf showToast:@"Шторка входа активна (перетащи куда удобно)"];
+    };
+
+    self.vaultQuickStrip.onShowToast = ^(NSString *msg) {
+        [weakSelf showToast:msg];
+    };
+    self.vaultQuickStrip.onExpandPanelRequested = ^{
+        [weakSelf.vaultQuickStrip setActiveVisible:NO inContainerBounds:CGRectZero];
+        [weakSelf toggleVaultPanel];
+    };
+    self.vaultQuickStrip.onCloseRequested = ^{
+        [weakSelf showToast:@"Шторка скрыта"];
+    };
+
+    [IGVaultStore sharedStore].onStoreUpdated = ^{
+        if (!weakSelf.vaultPanel.hidden) {
+            [weakSelf.vaultPanel reloadAllData];
+        }
+        if (!weakSelf.vaultQuickStrip.hidden) {
+            [weakSelf.vaultQuickStrip refreshContent];
+        }
     };
 
     self.settingsPanel.onDataChanged = ^{
@@ -407,6 +465,8 @@
             [[ACTouchEngine sharedEngine] stop];
         }
         self.settingsPanel.hidden = YES;
+        [self.vaultPanel setPanelVisible:NO];
+        [self.vaultQuickStrip setActiveVisible:NO inContainerBounds:CGRectZero];
 
         // Temporarily hide existing markers so the host app is completely unobstructed while recording
         self.markersHidden = YES;
@@ -438,6 +498,8 @@
     } else {
         // Auto-hide settings panel when starting so it doesn't obstruct target buttons
         self.settingsPanel.hidden = YES;
+        [self.vaultPanel setPanelVisible:NO];
+        [self.vaultQuickStrip setActiveVisible:NO inContainerBounds:CGRectZero];
 
         ACPreset *preset = [ACPresetStore sharedStore].activePreset;
         NSString *errReason = nil;
@@ -448,11 +510,25 @@
 }
 
 - (void)toggleSettingsPanel {
-    self.settingsPanel.hidden = !self.settingsPanel.hidden;
-    if (!self.settingsPanel.hidden) {
+    BOOL show = self.settingsPanel.hidden;
+    if (show) {
+        [self.vaultPanel setPanelVisible:NO];
+    }
+    self.settingsPanel.hidden = !show;
+    if (show) {
         [self.settingsPanel layoutForContainerSize:[self currentCanvasSize]];
         [self.settingsPanel reloadAllData];
     }
+}
+
+- (void)toggleVaultPanel {
+    BOOL show = self.vaultPanel.hidden;
+    if (show) {
+        self.settingsPanel.hidden = YES;
+        [self.vaultQuickStrip setActiveVisible:NO inContainerBounds:CGRectZero];
+        [self.vaultPanel layoutForContainerSize:[self currentCanvasSize]];
+    }
+    [self.vaultPanel setPanelVisible:show];
 }
 
 - (void)toggleMarkersVisibility {
@@ -508,6 +584,13 @@
     [self.settingsPanel layoutForContainerSize:newSize];
     if (!self.settingsPanel.hidden) {
         [self.settingsPanel reloadAllData];
+    }
+    [self.vaultPanel layoutForContainerSize:newSize];
+    if (!self.vaultPanel.hidden) {
+        [self.vaultPanel reloadAllData];
+    }
+    if (!self.vaultQuickStrip.hidden) {
+        [self.vaultQuickStrip clampToContainerBounds:CGRectMake(0, 0, newSize.width, newSize.height) animated:YES];
     }
     [self.controlBar clampToContainerBounds:CGRectMake(0, 0, newSize.width, newSize.height) animated:YES];
 }

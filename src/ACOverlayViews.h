@@ -57,6 +57,7 @@ typedef NS_ENUM(NSInteger, ACMarkerRole) {
 @property (nonatomic, copy, nullable) dispatch_block_t onToggleRecord;
 @property (nonatomic, copy, nullable) dispatch_block_t onAddTap;
 @property (nonatomic, copy, nullable) dispatch_block_t onAddSwipe;
+@property (nonatomic, copy, nullable) dispatch_block_t onToggleVault;
 @property (nonatomic, copy, nullable) dispatch_block_t onToggleSettings;
 @property (nonatomic, copy, nullable) dispatch_block_t onToggleMarkersVisibility;
 

@@ -83,6 +83,10 @@ CLICKER_SOURCES=(
     "src/ACTouchRecorder.m"
     "src/ACOverlayViews.m"
     "src/ACSettingsPanelView.m"
+    "src/IGVaultTOTP.m"
+    "src/IGTextInjector.m"
+    "src/IGVaultStore.m"
+    "src/IGVaultPanelView.m"
     "src/ACAutoClickerController.m"
     "${ZSF_ADD}/UITouch-KIFAdditions.m"
 )

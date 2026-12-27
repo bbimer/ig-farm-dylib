@@ -1,10 +1,10 @@
 //
 //  Tweak.x
-//  IGFarm (IGIsolator + AutoClicker)
+//  IGFarm (IGIsolator + AutoClicker + IGVault Manager)
 //
 //  Zero-dependency injection entry point for non-jailbroken iOS 14-26.
 //  Installs Keychain / AppGroup / UserDefaults / IDFV isolation BEFORE main(),
-//  then mounts the collapsible Reels warm-up AutoClicker overlay once active.
+//  then mounts the collapsible Reels warm-up AutoClicker & Account/Content Vault overlay once active.
 //
 
 #import <UIKit/UIKit.h>
