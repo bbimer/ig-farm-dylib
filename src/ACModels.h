@@ -100,6 +100,9 @@ typedef NS_ENUM(NSInteger, ACExecutionMode) {
 - (nullable NSString *)exportPresetToJSONString:(ACPreset *)preset;
 - (nullable ACPreset *)importPresetFromJSONString:(NSString *)jsonString error:(NSError * _Nullable * _Nullable)error;
 
+- (NSArray<NSDictionary *> *)exportAllPresetsArray;
+- (NSInteger)applyCloudPresetsArray:(NSArray<NSDictionary *> *)presetDicts activePresetName:(nullable NSString *)activeName;
+
 @end
 
 NS_ASSUME_NONNULL_END

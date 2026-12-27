@@ -584,4 +584,32 @@ static ACPreset *ACBuildReelsScrollOnlyPreset(void) {
     return preset;
 }
 
+- (NSArray<NSDictionary *> *)exportAllPresetsArray {
+    NSMutableArray<NSDictionary *> *arr = [NSMutableArray arrayWithCapacity:self.presets.count];
+    for (ACPreset *p in self.presets) {
+        [arr addObject:[p toDictionary]];
+    }
+    return arr;
+}
+
+- (NSInteger)applyCloudPresetsArray:(NSArray<NSDictionary *> *)presetDicts activePresetName:(nullable NSString *)activeName {
+    if (![presetDicts isKindOfClass:[NSArray class]] || presetDicts.count == 0) return 0;
+    NSMutableArray<ACPreset *> *parsed = [NSMutableArray array];
+    NSString *matchedActiveId = nil;
+    for (id raw in presetDicts) {
+        ACPreset *p = [ACPreset fromDictionary:raw];
+        if (p && p.actions.count > 0) {
+            [parsed addObject:p];
+            if (activeName.length > 0 && [p.name isEqualToString:activeName]) {
+                matchedActiveId = p.presetId;
+            }
+        }
+    }
+    if (parsed.count == 0) return 0;
+    [self.presets setArray:parsed];
+    self.activePresetId = matchedActiveId ?: parsed.firstObject.presetId;
+    [self save];
+    return (NSInteger)parsed.count;
+}
+
 @end

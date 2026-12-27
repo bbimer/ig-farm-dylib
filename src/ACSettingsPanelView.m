@@ -5,6 +5,7 @@
 
 #import "ACSettingsPanelView.h"
 #import "IGIsolator.h"
+#import "IGVaultStore.h"
 
 @interface ACSettingsPanelView ()
 
@@ -43,17 +44,18 @@
         self.layer.shadowRadius = 16.0;
         self.layer.shadowOffset = CGSizeMake(0, 6);
 
-        UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark];
+        UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark];
         _blurView = [[UIVisualEffectView alloc] initWithEffect:blur];
         _blurView.frame = self.bounds;
         _blurView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         _blurView.layer.cornerRadius = 18.0;
         _blurView.layer.masksToBounds = YES;
-        _blurView.layer.borderWidth = 1.0;
-        _blurView.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.16].CGColor;
+        _blurView.layer.borderWidth = 0.8;
+        _blurView.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.15].CGColor;
         [self addSubview:_blurView];
 
         UIView *content = _blurView.contentView;
+        content.backgroundColor = [UIColor colorWithRed:0.03 green:0.04 blue:0.06 alpha:0.52];
 
         _headerTitleLabel = [[UILabel alloc] init];
         _headerTitleLabel.font = [UIFont boldSystemFontOfSize:16];
@@ -184,9 +186,11 @@
     [btn setTitle:title forState:UIControlStateNormal];
     [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     btn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    btn.titleLabel.adjustsFontSizeToFitWidth = YES;
+    btn.titleLabel.minimumScaleFactor = 0.76;
     btn.backgroundColor = bg;
     btn.layer.cornerRadius = 9.0;
-    btn.contentEdgeInsets = UIEdgeInsetsMake(7, 10, 7, 10);
+    btn.contentEdgeInsets = UIEdgeInsetsMake(7, 8, 7, 8);
     [btn addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
     return btn;
 }
@@ -557,6 +561,11 @@
     [topBtns addArrangedSubview:importBtn];
     [self.contentStack addArrangedSubview:topBtns];
 
+    UIButton *cloudPushBtn = [self makePillButton:@"Раздать мои схемы на все клоны (VPS)"
+                                          bgColor:[UIColor colorWithRed:0.45 green:0.25 blue:0.78 alpha:0.92]
+                                           target:self action:@selector(pushPresetsToCloudTapped)];
+    [self.contentStack addArrangedSubview:cloudPushBtn];
+
     UILabel *cap = [self makeSectionCaption:[NSString stringWithFormat:@"Сохранено схем: %lu (изолировано по Bundle ID)", (unsigned long)store.presets.count]];
     cap.numberOfLines = 0;
     [self.contentStack addArrangedSubview:cap];
@@ -865,8 +874,24 @@
         [self reloadAllData];
         [self emitToast:[NSString stringWithFormat:@"Импортировано: %@", imported.name]];
     } else {
-        [self emitToast:err.localizedDescription ?: @"В буфере нет валидного JSON"];
+        // Fallback: try Master JSON bundle format (clicker_presets / captions / accounts)
+        __weak typeof(self) weakSelf = self;
+        [[IGVaultStore sharedStore] importMasterConfigJSON:clip completion:^(BOOL ok, NSString *msg) {
+            if (ok) {
+                [weakSelf notifyChanged];
+                [weakSelf reloadAllData];
+            }
+            [weakSelf emitToast:msg ?: (err.localizedDescription ?: @"В буфере нет валидного JSON")];
+        }];
     }
+}
+
+- (void)pushPresetsToCloudTapped {
+    __weak typeof(self) weakSelf = self;
+    [[IGVaultStore sharedStore] pushLocalClickerPresetsToCloudWithCompletion:^(BOOL ok, NSString *msg) {
+        (void)ok;
+        if (msg.length > 0) [weakSelf emitToast:msg];
+    }];
 }
 
 - (void)isoLayerSwitchChanged:(UISwitch *)sw {

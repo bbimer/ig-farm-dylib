@@ -318,7 +318,10 @@
 
 @interface ACFloatingControlBar ()
 @property (nonatomic, assign, readwrite) BOOL isCollapsed;
+@property (nonatomic, assign) BOOL isStealthTucked;
+@property (nonatomic, assign) BOOL dockedOnLeft;
 @property (nonatomic, strong) UIVisualEffectView *blurView;
+@property (nonatomic, strong) UIView *tintOverlay;
 @property (nonatomic, strong) UIStackView *stackView;
 @property (nonatomic, strong) UIButton *runBtn;
 @property (nonatomic, strong) UIButton *recordBtn;
@@ -330,53 +333,62 @@
 @property (nonatomic, strong) UIButton *visibilityBtn;
 @property (nonatomic, strong) UIButton *collapseBtn;
 @property (nonatomic, strong) UIButton *orbBtn;
+@property (nonatomic, strong) UIView *stealthBarIndicator;
+@property (nonatomic, strong, nullable) NSTimer *stealthTimer;
 @end
 
 @implementation ACFloatingControlBar
 
-static const CGFloat kBarWidth = 48.0;
-static const CGFloat kBarExpandedHeight = 344.0;
-static const CGFloat kOrbSize = 44.0;
+static const CGFloat kBarWidth = 46.0;
+static const CGFloat kBarExpandedHeight = 340.0;
+static const CGFloat kOrbSize = 36.0;
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:CGRectMake(frame.origin.x, frame.origin.y, kBarWidth, kBarExpandedHeight)];
     if (self) {
-        self.layer.cornerRadius = 24.0;
-        self.layer.shadowColor = [UIColor blackColor].CGColor;
-        self.layer.shadowOpacity = 0.35;
-        self.layer.shadowRadius = 8.0;
-        self.layer.shadowOffset = CGSizeMake(0, 3);
+        _dockedOnLeft = NO;
+        _isStealthTucked = NO;
 
-        UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark];
+        self.layer.cornerRadius = kBarWidth * 0.5;
+        self.layer.shadowColor = [UIColor blackColor].CGColor;
+        self.layer.shadowOpacity = 0.42;
+        self.layer.shadowRadius = 10.0;
+        self.layer.shadowOffset = CGSizeMake(0, 4);
+
+        UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark];
         _blurView = [[UIVisualEffectView alloc] initWithEffect:blur];
         _blurView.frame = self.bounds;
-        _blurView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        _blurView.layer.cornerRadius = 24.0;
+        _blurView.layer.cornerRadius = kBarWidth * 0.5;
         _blurView.layer.masksToBounds = YES;
-        _blurView.layer.borderWidth = 1.0;
-        _blurView.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.18].CGColor;
+        _blurView.layer.borderWidth = 0.8;
+        _blurView.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.15].CGColor;
         [self addSubview:_blurView];
 
+        _tintOverlay = [[UIView alloc] initWithFrame:self.bounds];
+        _tintOverlay.backgroundColor = [UIColor colorWithRed:0.03 green:0.04 blue:0.06 alpha:0.55];
+        _tintOverlay.userInteractionEnabled = NO;
+        [_blurView.contentView addSubview:_tintOverlay];
+
         // Drag handle pill at top
-        UIView *grip = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 22, 3.5)];
-        grip.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.4];
-        grip.layer.cornerRadius = 1.75;
+        UIView *grip = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 20, 3.0)];
+        grip.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.35];
+        grip.layer.cornerRadius = 1.5;
         grip.translatesAutoresizingMaskIntoConstraints = NO;
 
-        _runBtn = [self makeIconButton:@"▶" tint:[UIColor colorWithRed:0.19 green:0.82 blue:0.35 alpha:1.0] action:@selector(tapRun)];
-        _recordBtn = [self makeIconButton:@"●" tint:[UIColor colorWithRed:1.0 green:0.27 blue:0.23 alpha:1.0] action:@selector(tapRecord)];
+        _runBtn = [self makeIconButton:@"▶" tint:[UIColor colorWithRed:0.19 green:0.86 blue:0.42 alpha:1.0] action:@selector(tapRun)];
+        _recordBtn = [self makeIconButton:@"●" tint:[UIColor colorWithRed:1.0 green:0.30 blue:0.26 alpha:1.0] action:@selector(tapRecord)];
         _cycleBadge = [[UILabel alloc] init];
-        _cycleBadge.font = [UIFont monospacedDigitSystemFontOfSize:9.5 weight:UIFontWeightSemibold];
-        _cycleBadge.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.85];
+        _cycleBadge.font = [UIFont monospacedDigitSystemFontOfSize:9.0 weight:UIFontWeightSemibold];
+        _cycleBadge.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.80];
         _cycleBadge.textAlignment = NSTextAlignmentCenter;
         _cycleBadge.text = @"IDLE";
 
-        _addTapBtn = [self makeIconButton:@"⊕" tint:[UIColor colorWithRed:0.0 green:0.75 blue:1.0 alpha:1.0] action:@selector(tapAddTap)];
-        _addSwipeBtn = [self makeIconButton:@"↗" tint:[UIColor colorWithRed:1.0 green:0.62 blue:0.04 alpha:1.0] action:@selector(tapAddSwipe)];
-        _vaultBtn = [self makeIconButton:@"◈" tint:[UIColor colorWithRed:0.22 green:0.88 blue:0.52 alpha:1.0] action:@selector(tapVault)];
-        _settingsBtn = [self makeIconButton:@"⚙" tint:[UIColor whiteColor] action:@selector(tapSettings)];
-        _visibilityBtn = [self makeIconButton:@"◉" tint:[UIColor colorWithWhite:0.9 alpha:1.0] action:@selector(tapVisibility)];
-        _collapseBtn = [self makeIconButton:@"‹" tint:[[UIColor whiteColor] colorWithAlphaComponent:0.7] action:@selector(tapCollapse)];
+        _addTapBtn = [self makeIconButton:@"⊕" tint:[UIColor colorWithRed:0.15 green:0.78 blue:1.0 alpha:1.0] action:@selector(tapAddTap)];
+        _addSwipeBtn = [self makeIconButton:@"↗" tint:[UIColor colorWithRed:1.0 green:0.64 blue:0.08 alpha:1.0] action:@selector(tapAddSwipe)];
+        _vaultBtn = [self makeIconButton:@"◈" tint:[UIColor colorWithRed:0.22 green:0.90 blue:0.54 alpha:1.0] action:@selector(tapVault)];
+        _settingsBtn = [self makeIconButton:@"⚙" tint:[[UIColor whiteColor] colorWithAlphaComponent:0.92] action:@selector(tapSettings)];
+        _visibilityBtn = [self makeIconButton:@"◉" tint:[UIColor colorWithWhite:0.88 alpha:1.0] action:@selector(tapVisibility)];
+        _collapseBtn = [self makeIconButton:@"‹" tint:[[UIColor whiteColor] colorWithAlphaComponent:0.65] action:@selector(tapCollapse)];
 
         _stackView = [[UIStackView alloc] initWithArrangedSubviews:@[
             grip, _runBtn, _recordBtn, _cycleBadge, _addTapBtn, _addSwipeBtn, _vaultBtn, _settingsBtn, _visibilityBtn, _collapseBtn
@@ -385,21 +397,22 @@ static const CGFloat kOrbSize = 44.0;
         _stackView.alignment = UIStackViewAlignmentCenter;
         _stackView.distribution = UIStackViewDistributionEqualSpacing;
         _stackView.frame = CGRectInset(self.bounds, 4, 10);
-        _stackView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [_blurView.contentView addSubview:_stackView];
 
         [NSLayoutConstraint activateConstraints:@[
-            [grip.widthAnchor constraintEqualToConstant:22],
-            [grip.heightAnchor constraintEqualToConstant:3.5],
+            [grip.widthAnchor constraintEqualToConstant:20],
+            [grip.heightAnchor constraintEqualToConstant:3.0],
         ]];
 
-        // Collapsed Orb button (hidden initially)
+        // Collapsed sleek micro-orb (layout managed explicitly in layoutSubviews - zero autoresizing drift!)
         _orbBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-        _orbBtn.frame = CGRectMake(0, 0, kOrbSize, kOrbSize);
-        _orbBtn.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        _orbBtn.frame = self.bounds;
+        _orbBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentCenter;
+        _orbBtn.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
         [_orbBtn setTitle:@"IG" forState:UIControlStateNormal];
-        _orbBtn.titleLabel.font = [UIFont boldSystemFontOfSize:14];
-        [_orbBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        _orbBtn.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightHeavy];
+        _orbBtn.titleLabel.textAlignment = NSTextAlignmentCenter;
+        [_orbBtn setTitleColor:[[UIColor whiteColor] colorWithAlphaComponent:0.92] forState:UIControlStateNormal];
         [_orbBtn addTarget:self action:@selector(tapExpandOrb) forControlEvents:UIControlEventTouchUpInside];
         UILongPressGestureRecognizer *orbHold = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleOrbLongPress:)];
         orbHold.minimumPressDuration = 0.35;
@@ -407,10 +420,36 @@ static const CGFloat kOrbSize = 44.0;
         _orbBtn.hidden = YES;
         [_blurView.contentView addSubview:_orbBtn];
 
+        // Minimalist edge indicator shown when tucked into the screen bezel in stealth mode
+        _stealthBarIndicator = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 2.5, 16.0)];
+        _stealthBarIndicator.backgroundColor = [UIColor colorWithRed:0.25 green:0.90 blue:0.56 alpha:0.90];
+        _stealthBarIndicator.layer.cornerRadius = 1.25;
+        _stealthBarIndicator.userInteractionEnabled = NO;
+        _stealthBarIndicator.hidden = YES;
+        [_blurView.contentView addSubview:_stealthBarIndicator];
+
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
         [self addGestureRecognizer:pan];
     }
     return self;
+}
+
+- (void)dealloc {
+    [self.stealthTimer invalidate];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    self.blurView.frame = self.bounds;
+    self.tintOverlay.frame = self.bounds;
+    if (!self.isCollapsed) {
+        self.stackView.frame = CGRectInset(self.bounds, 4.0, 10.0);
+    }
+    self.orbBtn.frame = self.bounds;
+
+    // Place the slim stealth indicator on the visible inner lip of the tucked pill
+    CGFloat indX = self.dockedOnLeft ? (self.bounds.size.width - 6.0) : 3.5;
+    self.stealthBarIndicator.frame = CGRectMake(indX, (self.bounds.size.height - 16.0) * 0.5, 2.5, 16.0);
 }
 
 - (UIButton *)makeIconButton:(NSString *)title tint:(UIColor *)tint action:(SEL)action {
@@ -450,7 +489,7 @@ static const CGFloat kOrbSize = 44.0;
         self.cycleBadge.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.75];
         self.blurView.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.18].CGColor;
         [self.orbBtn setTitle:@"IG" forState:UIControlStateNormal];
-        self.orbBtn.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+        self.orbBtn.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightHeavy];
     }
 }
 
@@ -463,64 +502,161 @@ static const CGFloat kOrbSize = 44.0;
         self.cycleBadge.textColor = [UIColor colorWithRed:1.0 green:0.36 blue:0.32 alpha:1.0];
         self.blurView.layer.borderColor = [UIColor colorWithRed:1.0 green:0.27 blue:0.23 alpha:0.95].CGColor;
         [self.orbBtn setTitle:[NSString stringWithFormat:@"R%ld", (long)steps] forState:UIControlStateNormal];
-        self.orbBtn.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightBold];
+        self.orbBtn.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightBold];
     } else {
         [self.recordBtn setTitle:@"●" forState:UIControlStateNormal];
         [self.recordBtn setTitleColor:[UIColor colorWithRed:1.0 green:0.27 blue:0.23 alpha:1.0] forState:UIControlStateNormal];
         if (!self.isRunning) {
             self.cycleBadge.text = @"IDLE";
             self.cycleBadge.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.75];
-            self.blurView.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.18].CGColor;
+            self.blurView.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.15].CGColor;
             [self.orbBtn setTitle:@"IG" forState:UIControlStateNormal];
-            self.orbBtn.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+            self.orbBtn.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightHeavy];
         }
     }
 }
 
+- (void)scheduleStealthTuckIfNeeded {
+    [self.stealthTimer invalidate];
+    self.stealthTimer = nil;
+    if (!self.isCollapsed) return;
+
+    __weak typeof(self) weakSelf = self;
+    self.stealthTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:NO block:^(NSTimer *t) {
+        (void)t;
+        [weakSelf enterStealthTuckAnimated:YES];
+    }];
+}
+
+- (void)enterStealthTuckAnimated:(BOOL)animated {
+    if (!self.isCollapsed || !self.superview) return;
+    self.isStealthTucked = YES;
+    CGRect container = self.superview.bounds;
+    self.dockedOnLeft = (self.center.x < container.size.width * 0.5);
+
+    // Tuck ~62% of the 36pt pill off-screen so only a clean ~13pt dark-glass edge lip remains visible
+    CGFloat visibleLip = 13.0;
+    CGFloat halfW = self.bounds.size.width * 0.5;
+    CGFloat targetX = self.dockedOnLeft
+        ? (visibleLip - halfW)
+        : (container.size.width - visibleLip + halfW);
+
+    dispatch_block_t apply = ^{
+        self.center = CGPointMake(targetX, self.center.y);
+        self.alpha = self.isRunning ? 0.58 : 0.30;
+        self.orbBtn.titleLabel.alpha = 0.0;
+        self.stealthBarIndicator.hidden = NO;
+        [self setNeedsLayout];
+        [self layoutIfNeeded];
+    };
+
+    if (animated) {
+        [UIView animateWithDuration:0.32 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.2 options:UIViewAnimationOptionAllowUserInteraction animations:apply completion:nil];
+    } else {
+        apply();
+    }
+}
+
+- (void)wakeFromStealthAnimated:(BOOL)animated {
+    [self.stealthTimer invalidate];
+    self.stealthTimer = nil;
+    self.isStealthTucked = NO;
+
+    dispatch_block_t apply = ^{
+        self.alpha = 1.0;
+        self.orbBtn.titleLabel.alpha = 1.0;
+        self.stealthBarIndicator.hidden = YES;
+    };
+    if (animated) {
+        [UIView animateWithDuration:0.16 animations:apply];
+    } else {
+        apply();
+    }
+}
+
 - (void)setCollapsed:(BOOL)collapsed animated:(BOOL)animated {
+    [self.stealthTimer invalidate];
+    self.stealthTimer = nil;
     self.isCollapsed = collapsed;
+    self.isStealthTucked = NO;
+
     CGPoint oldCenter = self.center;
+    if (self.superview && self.superview.bounds.size.width > 1.0) {
+        self.dockedOnLeft = (oldCenter.x < self.superview.bounds.size.width * 0.5);
+    }
+
     CGRect targetBounds = collapsed
         ? CGRectMake(0, 0, kOrbSize, kOrbSize)
         : CGRectMake(0, 0, kBarWidth, kBarExpandedHeight);
 
     dispatch_block_t apply = ^{
+        self.alpha = 1.0;
         self.bounds = targetBounds;
         self.center = oldCenter;
-        CGFloat radius = collapsed ? (kOrbSize * 0.5) : 24.0;
+        CGFloat radius = collapsed ? (kOrbSize * 0.5) : (kBarWidth * 0.5);
         self.layer.cornerRadius = radius;
         self.blurView.layer.cornerRadius = radius;
         self.stackView.hidden = collapsed;
         self.orbBtn.hidden = !collapsed;
+        self.orbBtn.titleLabel.alpha = 1.0;
+        self.stealthBarIndicator.hidden = YES;
+        [self setNeedsLayout];
+        [self layoutIfNeeded];
         if (self.superview) {
             [self clampToContainerBounds:self.superview.bounds animated:NO];
         }
     };
 
     if (animated) {
-        [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:apply completion:nil];
+        [UIView animateWithDuration:0.28
+                              delay:0
+             usingSpringWithDamping:0.82
+              initialSpringVelocity:0.3
+                            options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionAllowUserInteraction
+                         animations:apply
+                         completion:^(BOOL finished) {
+            (void)finished;
+            if (self.isCollapsed) {
+                [self scheduleStealthTuckIfNeeded];
+            }
+        }];
     } else {
         apply();
+        if (collapsed) {
+            [self scheduleStealthTuckIfNeeded];
+        }
     }
 }
 
 - (void)clampToContainerBounds:(CGRect)bounds animated:(BOOL)animated {
     if (bounds.size.width <= 1.0 || bounds.size.height <= 1.0) return;
 
+    if (self.isCollapsed && self.isStealthTucked) {
+        [self enterStealthTuckAnimated:animated];
+        return;
+    }
+
     CGFloat halfW = self.bounds.size.width * 0.5;
     CGFloat halfH = self.bounds.size.height * 0.5;
-    CGFloat marginX = 6.0;
-    CGFloat topMargin = 38.0;
-    CGFloat bottomMargin = 24.0;
+    CGFloat marginX = self.isCollapsed ? 6.0 : 8.0;
+    CGFloat topMargin = 46.0;
+    CGFloat bottomMargin = 28.0;
 
     CGPoint c = self.center;
-    c.x = MAX(halfW + marginX, MIN(c.x, bounds.size.width - halfW - marginX));
+    // Magnetically snap horizontally to the nearest left or right screen edge
+    self.dockedOnLeft = (c.x < bounds.size.width * 0.5);
+    c.x = self.dockedOnLeft ? (halfW + marginX) : (bounds.size.width - halfW - marginX);
     c.y = MAX(halfH + topMargin, MIN(c.y, bounds.size.height - halfH - bottomMargin));
 
     if (animated) {
-        [UIView animateWithDuration:0.22 animations:^{
+        [UIView animateWithDuration:0.26
+                              delay:0
+             usingSpringWithDamping:0.84
+              initialSpringVelocity:0.2
+                            options:UIViewAnimationOptionAllowUserInteraction
+                         animations:^{
             self.center = c;
-        }];
+        } completion:nil];
     } else {
         self.center = c;
     }
@@ -530,12 +666,19 @@ static const CGFloat kOrbSize = 44.0;
     UIView *container = self.superview;
     if (!container) return;
 
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        [self wakeFromStealthAnimated:YES];
+    }
+
     CGPoint delta = [pan translationInView:container];
     self.center = CGPointMake(self.center.x + delta.x, self.center.y + delta.y);
     [pan setTranslation:CGPointZero inView:container];
 
     if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
         [self clampToContainerBounds:container.bounds animated:YES];
+        if (self.isCollapsed) {
+            [self scheduleStealthTuckIfNeeded];
+        }
     }
 }
 

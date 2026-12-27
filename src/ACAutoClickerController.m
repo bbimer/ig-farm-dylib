@@ -136,9 +136,9 @@
     [rootView addSubview:self.vaultQuickStrip];
 
     // 4. Collapsible floating control bar
-    CGFloat barX = MAX(10.0, size.width - 60.0);
-    CGFloat barY = MAX(80.0, (size.height - 344.0) * 0.5);
-    self.controlBar = [[ACFloatingControlBar alloc] initWithFrame:CGRectMake(barX, barY, 48.0, 344.0)];
+    CGFloat barX = MAX(8.0, size.width - 54.0);
+    CGFloat barY = MAX(80.0, (size.height - 340.0) * 0.5);
+    self.controlBar = [[ACFloatingControlBar alloc] initWithFrame:CGRectMake(barX, barY, 46.0, 340.0)];
     self.controlBar.markersHidden = self.markersHidden;
     [rootView addSubview:self.controlBar];
 
@@ -239,6 +239,12 @@
         }
         if (!weakSelf.vaultQuickStrip.hidden) {
             [weakSelf.vaultQuickStrip refreshContent];
+        }
+    };
+    [IGVaultStore sharedStore].onClickerPresetsSynced = ^{
+        [weakSelf rebuildMarkers];
+        if (!weakSelf.settingsPanel.hidden) {
+            [weakSelf.settingsPanel reloadAllData];
         }
     };
 

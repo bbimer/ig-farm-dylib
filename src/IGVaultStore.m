@@ -5,6 +5,7 @@
 
 #import "IGVaultStore.h"
 #import "IGIsolator.h"
+#import "ACModels.h"
 #import <math.h>
 #import <stdlib.h>
 
@@ -152,6 +153,7 @@ static NSInteger igv_int(NSDictionary *dict, NSString *key, NSInteger fallback) 
 @interface IGVaultStore ()
 @property (nonatomic, assign, readwrite) NSTimeInterval serverClockOffset;
 @property (nonatomic, assign, readwrite) NSTimeInterval lastSyncTimestamp;
+@property (nonatomic, assign) NSInteger lastAppliedClickerTimestamp;
 @property (nonatomic, copy, readwrite, nullable) NSString *lastSyncError;
 @property (nonatomic, assign, readwrite) BOOL isSyncing;
 
@@ -254,6 +256,7 @@ static NSInteger igv_int(NSDictionary *dict, NSString *key, NSInteger fallback) 
         @"active_caption_pack": self.activeCaptionPack ?: @"",
         @"server_clock_offset": @(self.serverClockOffset),
         @"last_sync_ts": @(self.lastSyncTimestamp),
+        @"last_clicker_ts": @(self.lastAppliedClickerTimestamp),
         @"groups": gArr,
         @"accounts": aArr,
         @"captions": cArr,
@@ -287,6 +290,7 @@ static NSInteger igv_int(NSDictionary *dict, NSString *key, NSInteger fallback) 
     if ([root[@"last_sync_ts"] isKindOfClass:[NSNumber class]]) {
         self.lastSyncTimestamp = [root[@"last_sync_ts"] doubleValue];
     }
+    self.lastAppliedClickerTimestamp = igv_int(root, @"last_clicker_ts", 0);
 
     [self.mGroups removeAllObjects];
     if ([root[@"groups"] isKindOfClass:[NSArray class]]) {
@@ -684,6 +688,23 @@ static NSInteger igv_int(NSDictionary *dict, NSString *key, NSInteger fallback) 
             }
         }
 
+        // Auto-apply cloud AutoClicker presets when updated on VPS
+        NSDictionary *clk = [json[@"clicker"] isKindOfClass:[NSDictionary class]] ? json[@"clicker"] : nil;
+        if (clk) {
+            NSInteger clkUpdated = igv_int(clk, @"updated_at", 0);
+            NSArray *clkPresets = [clk[@"presets"] isKindOfClass:[NSArray class]] ? clk[@"presets"] : nil;
+            if (clkPresets.count > 0 && clkUpdated > self.lastAppliedClickerTimestamp) {
+                NSString *actName = igv_str(clk, @"active_preset", @"");
+                NSInteger applied = [[ACPresetStore sharedStore] applyCloudPresetsArray:clkPresets activePresetName:actName];
+                if (applied > 0) {
+                    self.lastAppliedClickerTimestamp = clkUpdated;
+                    if (self.onClickerPresetsSynced) {
+                        self.onClickerPresetsSynced();
+                    }
+                }
+            }
+        }
+
         self.lastSyncTimestamp = [[NSDate date] timeIntervalSince1970];
         self.lastSyncError = nil;
         [self save];
@@ -922,6 +943,116 @@ static NSInteger igv_int(NSDictionary *dict, NSString *key, NSInteger fallback) 
     NSDictionary *body = account ? @{@"account_id": @(account.accountId)} : @{};
     [self performRequestMethod:@"POST" path:path jsonBody:body completion:^(NSDictionary *json, NSString *err) {
         (void)json; (void)err;
+    }];
+}
+
+- (void)pushLocalClickerPresetsToCloudWithCompletion:(nullable void (^)(BOOL ok, NSString * _Nullable message))completion {
+    if (!self.isConfigured) {
+        if (completion) completion(NO, @"Сначала подключи VPS во вкладке Связь");
+        return;
+    }
+    ACPresetStore *pStore = [ACPresetStore sharedStore];
+    NSArray<NSDictionary *> *arr = [pStore exportAllPresetsArray];
+    if (arr.count == 0) {
+        if (completion) completion(NO, @"Нет схем для отправки");
+        return;
+    }
+    NSDictionary *payload = @{
+        @"presets": arr,
+        @"active_preset": pStore.activePreset.name ?: @"",
+    };
+    __weak typeof(self) weakSelf = self;
+    [self performRequestMethod:@"POST" path:@"/api/v1/clicker" jsonBody:payload completion:^(NSDictionary *json, NSString *err) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        if (err || ![json[@"ok"] boolValue]) {
+            if (completion) completion(NO, err ?: @"Ошибка отправки схем");
+            return;
+        }
+        NSDictionary *clk = [json[@"clicker"] isKindOfClass:[NSDictionary class]] ? json[@"clicker"] : nil;
+        if (clk) {
+            self.lastAppliedClickerTimestamp = igv_int(clk, @"updated_at", self.lastAppliedClickerTimestamp);
+            [self save];
+        }
+        if (completion) {
+            completion(YES, [NSString stringWithFormat:@"Отправлено %lu схем на все клоны", (unsigned long)arr.count]);
+        }
+    }];
+}
+
+- (void)importMasterConfigJSON:(NSString *)jsonString
+                    completion:(nullable void (^)(BOOL ok, NSString * _Nullable message))completion {
+    NSString *trimmed = [jsonString stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) {
+        if (completion) completion(NO, @"Буфер обмена пуст");
+        return;
+    }
+    NSData *data = [trimmed dataUsingEncoding:NSUTF8StringEncoding];
+    NSError *parseErr = nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&parseErr];
+    if (![obj isKindOfClass:[NSDictionary class]]) {
+        if (completion) completion(NO, @"В буфере нет валидного JSON объекта { ... }");
+        return;
+    }
+    NSDictionary *payload = (NSDictionary *)obj;
+
+    // Optional connection bootstrap inside JSON
+    NSString *rawURL = igv_str(payload, @"api_url", @"");
+    NSString *rawKey = igv_str(payload, @"access_key", igv_str(payload, @"key", @""));
+    if (rawURL.length > 0 && rawKey.length >= 8) {
+        NSInteger gid = igv_int(payload, @"group_id", self.selectedGroupId);
+        NSString *gname = igv_str(payload, @"group_name", self.selectedGroupName);
+        [self configureWithURL:rawURL accessKey:rawKey groupId:gid groupName:gname];
+    }
+
+    // Apply clicker presets locally right away if present
+    NSArray *localPresets = nil;
+    if ([payload[@"clicker_presets"] isKindOfClass:[NSArray class]]) {
+        localPresets = payload[@"clicker_presets"];
+    } else if ([payload[@"presets"] isKindOfClass:[NSArray class]]) {
+        localPresets = payload[@"presets"];
+    } else if ([payload[@"actions"] isKindOfClass:[NSArray class]]) {
+        localPresets = @[payload];
+    }
+    NSInteger appliedLocal = 0;
+    if (localPresets.count > 0) {
+        NSString *actName = igv_str(payload, @"active_preset", @"");
+        appliedLocal = [[ACPresetStore sharedStore] applyCloudPresetsArray:localPresets activePresetName:actName];
+        if (appliedLocal > 0 && self.onClickerPresetsSynced) {
+            self.onClickerPresetsSynced();
+        }
+    }
+
+    if (!self.isConfigured) {
+        if (appliedLocal > 0) {
+            if (completion) completion(YES, [NSString stringWithFormat:@"Импортировано %ld схем локально", (long)appliedLocal]);
+        } else {
+            if (completion) completion(NO, @"Сначала подключи VPS (или добавь api_url и access_key в JSON)");
+        }
+        return;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    [self performRequestMethod:@"POST" path:@"/api/v1/config/import" jsonBody:payload completion:^(NSDictionary *json, NSString *err) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        if (err || ![json[@"ok"] boolValue]) {
+            if (completion) completion(NO, err ?: @"Ошибка импорта конфига на VPS");
+            return;
+        }
+        NSDictionary *sum = [json[@"summary"] isKindOfClass:[NSDictionary class]] ? json[@"summary"] : @{};
+        NSInteger accAdd = igv_int(sum, @"accounts_added", 0);
+        NSInteger capAdd = igv_int(sum, @"captions_added", 0);
+        NSInteger bioAdd = igv_int(sum, @"bios_added", 0);
+        NSInteger clkCnt = igv_int(sum, @"clicker_presets", appliedLocal);
+
+        [self syncWithCompletion:^(BOOL ok, NSString *msg) {
+            (void)ok; (void)msg;
+            if (completion) {
+                completion(YES, [NSString stringWithFormat:@"JSON ОК: +%ld акк, +%ld опис, +%ld bio, %ld схем",
+                                 (long)accAdd, (long)capAdd, (long)bioAdd, (long)clkCnt]);
+            }
+        }];
     }];
 }
 

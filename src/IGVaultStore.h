@@ -74,6 +74,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong, readonly) NSArray<IGVaultTemplate *> *bios;
 
 @property (nonatomic, copy, nullable) dispatch_block_t onStoreUpdated;
+@property (nonatomic, copy, nullable) dispatch_block_t onClickerPresetsSynced;
 
 + (instancetype)sharedStore;
 
@@ -111,6 +112,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)deleteTemplate:(IGVaultTemplate *)tpl
             completion:(nullable void (^)(BOOL ok, NSString * _Nullable message))completion;
 - (void)markTemplateUsed:(IGVaultTemplate *)tpl forAccount:(nullable IGVaultAccount *)account;
+
+// Cloud AutoClicker presets & unified Master JSON config import
+- (void)pushLocalClickerPresetsToCloudWithCompletion:(nullable void (^)(BOOL ok, NSString * _Nullable message))completion;
+- (void)importMasterConfigJSON:(NSString *)jsonString
+                    completion:(nullable void (^)(BOOL ok, NSString * _Nullable message))completion;
 
 + (NSString *)compactNumber:(NSInteger)num;
 + (NSString *)statusDisplayLabel:(NSString *)status;

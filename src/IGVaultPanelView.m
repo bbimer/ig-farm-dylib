@@ -52,15 +52,16 @@ static const CGFloat kStripHeight = 44.0;
         self.layer.shadowRadius = 10.0;
         self.layer.shadowOffset = CGSizeMake(0, 4);
 
-        UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark];
+        UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark];
         _blurView = [[UIVisualEffectView alloc] initWithEffect:blur];
         _blurView.frame = self.bounds;
         _blurView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         _blurView.layer.cornerRadius = 22.0;
         _blurView.layer.masksToBounds = YES;
-        _blurView.layer.borderWidth = 1.0;
-        _blurView.layer.borderColor = [UIColor colorWithRed:0.25 green:0.82 blue:0.55 alpha:0.65].CGColor;
+        _blurView.layer.borderWidth = 0.8;
+        _blurView.layer.borderColor = [UIColor colorWithRed:0.25 green:0.86 blue:0.55 alpha:0.60].CGColor;
         [self addSubview:_blurView];
+        _blurView.contentView.backgroundColor = [UIColor colorWithRed:0.03 green:0.04 blue:0.06 alpha:0.55];
 
         _loginBtn  = [self makeChip:@"Логин"  bg:[UIColor colorWithRed:0.0 green:0.50 blue:0.82 alpha:0.85] action:@selector(tapLogin)];
         _passBtn   = [self makeChip:@"Пароль" bg:[UIColor colorWithRed:0.35 green:0.38 blue:0.46 alpha:0.85] action:@selector(tapPass)];
@@ -284,17 +285,18 @@ static const CGFloat kStripHeight = 44.0;
         self.layer.shadowRadius = 18.0;
         self.layer.shadowOffset = CGSizeMake(0, 6);
 
-        UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark];
+        UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark];
         _blurView = [[UIVisualEffectView alloc] initWithEffect:blur];
         _blurView.frame = self.bounds;
         _blurView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         _blurView.layer.cornerRadius = 18.0;
         _blurView.layer.masksToBounds = YES;
-        _blurView.layer.borderWidth = 1.0;
-        _blurView.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.16].CGColor;
+        _blurView.layer.borderWidth = 0.8;
+        _blurView.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.15].CGColor;
         [self addSubview:_blurView];
 
         UIView *content = _blurView.contentView;
+        content.backgroundColor = [UIColor colorWithRed:0.03 green:0.04 blue:0.06 alpha:0.52];
 
         _headerTitleLabel = [[UILabel alloc] init];
         _headerTitleLabel.font = [UIFont boldSystemFontOfSize:15.5];
@@ -1174,6 +1176,11 @@ static const CGFloat kStripHeight = 44.0;
                                   target:self action:@selector(tapConnectFromClipboard)];
     [self.contentStack addArrangedSubview:clipBtn];
 
+    UIButton *jsonBtn = [self makeButton:@"Загрузить полный JSON конфиг из буфера"
+                                      bg:[UIColor colorWithRed:0.45 green:0.25 blue:0.78 alpha:0.92]
+                                  target:self action:@selector(tapImportMasterJSON)];
+    [self.contentStack addArrangedSubview:jsonBtn];
+
     UIView *infoCard = [self makeCard];
     UIStackView *st = [self installStackInCard:infoCard];
     st.spacing = 5.0;
@@ -1638,6 +1645,16 @@ static const CGFloat kStripHeight = 44.0;
             weakSelf.selectedTab = 0;
             weakSelf.tabControl.selectedSegmentIndex = 0;
         }
+        [weakSelf reloadAllData];
+        if (msg.length > 0) [weakSelf emitToast:msg];
+    }];
+}
+
+- (void)tapImportMasterJSON {
+    NSString *clip = [UIPasteboard generalPasteboard].string ?: @"";
+    __weak typeof(self) weakSelf = self;
+    [[IGVaultStore sharedStore] importMasterConfigJSON:clip completion:^(BOOL ok, NSString *msg) {
+        (void)ok;
         [weakSelf reloadAllData];
         if (msg.length > 0) [weakSelf emitToast:msg];
     }];
