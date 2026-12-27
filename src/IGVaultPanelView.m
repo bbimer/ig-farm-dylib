@@ -33,6 +33,7 @@ static NSString *igv_injectValue(NSString *value, NSString *label, BOOL replaceS
 @property (nonatomic, strong) UIButton *passBtn;
 @property (nonatomic, strong) UIButton *totpBtn;
 @property (nonatomic, strong) UIButton *capBtn;
+@property (nonatomic, strong) UIButton *swapBtn;
 @property (nonatomic, strong) UIButton *expandBtn;
 @property (nonatomic, strong) UIButton *closeBtn;
 @property (nonatomic, strong, nullable) NSTimer *tickTimer;
@@ -65,27 +66,30 @@ static const CGFloat kStripHeight = 44.0;
         _passBtn   = [self makeChip:@"Пароль" bg:[UIColor colorWithRed:0.35 green:0.38 blue:0.46 alpha:0.85] action:@selector(tapPass)];
         _totpBtn   = [self makeChip:@"2FA"    bg:[UIColor colorWithRed:0.16 green:0.62 blue:0.36 alpha:0.90] action:@selector(tapTotp)];
         _capBtn    = [self makeChip:@"Текст"  bg:[UIColor colorWithRed:0.78 green:0.45 blue:0.08 alpha:0.85] action:@selector(tapCaption)];
+        _swapBtn   = [self makeIcon:@"!" action:@selector(tapSwap)];
+        [_swapBtn setTitleColor:[UIColor colorWithRed:1.0 green:0.42 blue:0.32 alpha:1.0] forState:UIControlStateNormal];
         _expandBtn = [self makeIcon:@"≡" action:@selector(tapExpand)];
         _closeBtn  = [self makeIcon:@"✕" action:@selector(tapClose)];
 
         _totpBtn.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightBold];
 
         UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[
-            _loginBtn, _passBtn, _totpBtn, _capBtn, _expandBtn, _closeBtn
+            _loginBtn, _passBtn, _totpBtn, _capBtn, _swapBtn, _expandBtn, _closeBtn
         ]];
         stack.axis = UILayoutConstraintAxisHorizontal;
         stack.alignment = UIStackViewAlignmentCenter;
-        stack.spacing = 5.0;
+        stack.spacing = 4.0;
         stack.translatesAutoresizingMaskIntoConstraints = NO;
         [_blurView.contentView addSubview:stack];
 
         [NSLayoutConstraint activateConstraints:@[
-            [stack.leadingAnchor constraintEqualToAnchor:_blurView.contentView.leadingAnchor constant:8],
-            [stack.trailingAnchor constraintEqualToAnchor:_blurView.contentView.trailingAnchor constant:-6],
+            [stack.leadingAnchor constraintEqualToAnchor:_blurView.contentView.leadingAnchor constant:7],
+            [stack.trailingAnchor constraintEqualToAnchor:_blurView.contentView.trailingAnchor constant:-5],
             [stack.topAnchor constraintEqualToAnchor:_blurView.contentView.topAnchor constant:5],
             [stack.bottomAnchor constraintEqualToAnchor:_blurView.contentView.bottomAnchor constant:-5],
-            [_expandBtn.widthAnchor constraintEqualToConstant:28],
-            [_closeBtn.widthAnchor constraintEqualToConstant:28],
+            [_swapBtn.widthAnchor constraintEqualToConstant:24],
+            [_expandBtn.widthAnchor constraintEqualToConstant:26],
+            [_closeBtn.widthAnchor constraintEqualToConstant:26],
         ]];
 
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
@@ -224,6 +228,10 @@ static const CGFloat kStripHeight = 44.0;
     NSString *resolved = [IGVaultTOTP resolveSpintax:cap.body];
     [store markTemplateUsed:cap forAccount:acc];
     [self emitToast:igv_injectValue(resolved, [NSString stringWithFormat:@"описание (%@)", cap.pack], NO, self.window)];
+}
+
+- (void)tapSwap {
+    if (self.onInvalidSwapRequested) self.onInvalidSwapRequested();
 }
 
 - (void)tapExpand {
@@ -865,15 +873,15 @@ static const CGFloat kStripHeight = 44.0;
     UIStackView *cStack = [self installStackInCard:ctrlCard];
     cStack.spacing = 6.0;
 
-    [cStack addArrangedSubview:[self makeCaption:@"Управление слотом (синхронизируется с ботом):"]];
+    [cStack addArrangedSubview:[self makeCaption:@"Статус и замена невалида (мгновенная синхр. с VPS):"]];
 
     UIStackView *stRow = [[UIStackView alloc] init];
     stRow.axis = UILayoutConstraintAxisHorizontal;
-    stRow.spacing = 6.0;
+    stRow.spacing = 8.0;
     stRow.distribution = UIStackViewDistributionFillEqually;
-    [stRow addArrangedSubview:[self makeButton:@"В работе" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.14] target:self action:@selector(tapSlotMarkActive)]];
-    [stRow addArrangedSubview:[self makeButton:@"Мертв" bg:[UIColor colorWithRed:0.78 green:0.20 blue:0.20 alpha:0.85] target:self action:@selector(tapSlotMarkDead)]];
-    [stRow addArrangedSubview:[self makeButton:@"Заменить ↻" bg:[UIColor colorWithRed:0.84 green:0.46 blue:0.06 alpha:0.9] target:self action:@selector(tapSlotSwap)]];
+    NSString *stTitle = [NSString stringWithFormat:@"Статус: %@ ▾", [IGVaultStore statusDisplayLabel:acc.status]];
+    [stRow addArrangedSubview:[self makeButton:stTitle bg:[[UIColor whiteColor] colorWithAlphaComponent:0.16] target:self action:@selector(tapSlotStatusPicker)]];
+    [stRow addArrangedSubview:[self makeButton:@"Невалид -> Замена ↻" bg:[UIColor colorWithRed:0.84 green:0.32 blue:0.14 alpha:0.92] target:self action:@selector(tapSlotSwap)]];
     [cStack addArrangedSubview:stRow];
 
     [self.contentStack addArrangedSubview:ctrlCard];
@@ -960,6 +968,9 @@ static const CGFloat kStripHeight = 44.0;
                                      action:isMine ? @selector(tapUnpinAccountFromList:) : @selector(tapPinAccountFromList:)];
         pinBtn.tag = (NSInteger)i;
 
+        UIButton *stBtn = [self makeButton:@"Статус" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.14] target:self action:@selector(tapListStatusPicker:)];
+        stBtn.tag = (NSInteger)i;
+
         UIButton *lBtn = [self makeButton:@"Логин" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.14] target:self action:@selector(tapListCopyLogin:)];
         lBtn.tag = (NSInteger)i;
 
@@ -972,6 +983,7 @@ static const CGFloat kStripHeight = 44.0;
         tBtn.alpha = tBtn.enabled ? 1.0 : 0.35;
 
         [btns addArrangedSubview:pinBtn];
+        [btns addArrangedSubview:stBtn];
         [btns addArrangedSubview:lBtn];
         [btns addArrangedSubview:pBtn];
         [btns addArrangedSubview:tBtn];
@@ -1255,48 +1267,97 @@ static const CGFloat kStripHeight = 44.0;
     [self reloadAllData];
 }
 
-- (void)tapSlotMarkActive {
-    IGVaultAccount *acc = [[IGVaultStore sharedStore] pinnedAccount];
+- (void)presentStatusPickerForAccount:(IGVaultAccount *)acc {
     if (!acc) return;
     __weak typeof(self) weakSelf = self;
-    [[IGVaultStore sharedStore] updateAccount:acc status:@"active" note:nil completion:^(BOOL ok, NSString *msg) {
-        [weakSelf reloadAllData];
-        [weakSelf emitToast:ok ? @"Статус: в работе" : (msg ?: @"Ошибка")];
-    }];
-}
-
-- (void)tapSlotMarkDead {
-    IGVaultAccount *acc = [[IGVaultStore sharedStore] pinnedAccount];
-    if (!acc) return;
-    __weak typeof(self) weakSelf = self;
-    [[IGVaultStore sharedStore] updateAccount:acc status:@"dead" note:nil completion:^(BOOL ok, NSString *msg) {
-        [weakSelf reloadAllData];
-        [weakSelf emitToast:ok ? @"Помечен мертвым" : (msg ?: @"Ошибка")];
-    }];
-}
-
-- (void)tapSlotSwap {
-    IGVaultAccount *acc = [[IGVaultStore sharedStore] pinnedAccount];
-    if (!acc) return;
-
-    __weak typeof(self) weakSelf = self;
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Заменить слот?"
-                                                                   message:[NSString stringWithFormat:@"@%@ будет помечен мертвым, а на этот клон подтянется следующий свободный аккаунт.", acc.login]
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
+    NSString *title = [NSString stringWithFormat:@"Статус @%@", acc.login];
+    NSString *msg = [NSString stringWithFormat:@"Текущий: %@", [IGVaultStore statusDisplayLabel:acc.status]];
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:title
+                                                                   message:msg
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray<NSArray<NSString *> *> *opts = @[
+        @[@"free",   @"Свободен"],
+        @[@"active", @"В работе"],
+        @[@"issued", @"Выдан"],
+        @[@"dead",   @"Мертв / Невалид"],
+    ];
+    for (NSArray<NSString *> *opt in opts) {
+        NSString *stCode = opt[0];
+        NSString *stLabel = opt[1];
+        UIAlertActionStyle style = [stCode isEqualToString:@"dead"] ? UIAlertActionStyleDestructive : UIAlertActionStyleDefault;
+        [sheet addAction:[UIAlertAction actionWithTitle:stLabel style:style handler:^(UIAlertAction *a) {
+            (void)a;
+            [weakSelf restoreHostKeyWindow];
+            [[IGVaultStore sharedStore] updateAccount:acc status:stCode note:nil completion:^(BOOL ok, NSString *resMsg) {
+                [weakSelf reloadAllData];
+                [weakSelf emitToast:ok ? [NSString stringWithFormat:@"@%@ -> %@", acc.login, stLabel] : (resMsg ?: @"Ошибка")];
+            }];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
         (void)a;
         [weakSelf restoreHostKeyWindow];
     }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Заменить" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-        (void)a;
+    [self presentAlert:sheet];
+}
+
+- (void)tapSlotStatusPicker {
+    [self presentStatusPickerForAccount:[[IGVaultStore sharedStore] pinnedAccount]];
+}
+
+- (void)tapListStatusPicker:(UIButton *)btn {
+    IGVaultStore *store = [IGVaultStore sharedStore];
+    if (btn.tag < 0 || btn.tag >= (NSInteger)store.accounts.count) return;
+    [self presentStatusPickerForAccount:store.accounts[btn.tag]];
+}
+
+- (void)presentInvalidSwapSheetForPinnedAccount {
+    IGVaultAccount *acc = [[IGVaultStore sharedStore] pinnedAccount];
+    if (!acc) {
+        [self emitToast:@"Сначала закрепи аккаунт"];
+        return;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    NSString *title = [NSString stringWithFormat:@"Невалид @%@?", acc.login];
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:title
+                                                                   message:@"Старый пометится мертвым на VPS, а сюда подтянется следующий свободный из группы или пула Свободные."
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+
+    void (^doSwap)(NSString *) = ^(NSString *reason) {
         [weakSelf restoreHostKeyWindow];
-        [[IGVaultStore sharedStore] swapAccountSlot:acc markOldDead:YES completion:^(BOOL ok, IGVaultAccount *fresh, NSString *msg) {
+        [[IGVaultStore sharedStore] swapAccountSlot:acc markOldDead:YES oldNote:reason completion:^(BOOL ok, IGVaultAccount *fresh, NSString *msg) {
             (void)fresh;
             [weakSelf reloadAllData];
             [weakSelf emitToast:msg ?: (ok ? @"Слот заменен" : @"Ошибка замены")];
         }];
+    };
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Невалид (пароль/2FA) -> Заменить" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        (void)a;
+        doSwap(@"невалид");
     }]];
-    [self presentAlert:alert];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Бан / Чекпоинт -> Заменить" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        (void)a;
+        doSwap(@"бан/чекпоинт");
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Только пометить Мертв (без замены)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        [weakSelf restoreHostKeyWindow];
+        [[IGVaultStore sharedStore] updateAccount:acc status:@"dead" note:@"невалид" completion:^(BOOL ok, NSString *msg) {
+            [weakSelf reloadAllData];
+            [weakSelf emitToast:ok ? @"Помечен невалидом" : (msg ?: @"Ошибка")];
+        }];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
+        (void)a;
+        [weakSelf restoreHostKeyWindow];
+    }]];
+    [self presentAlert:sheet];
+}
+
+- (void)tapSlotSwap {
+    [self presentInvalidSwapSheetForPinnedAccount];
 }
 
 - (void)tapEditPinnedNote {

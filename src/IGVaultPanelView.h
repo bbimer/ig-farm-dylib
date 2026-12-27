@@ -13,6 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (nonatomic, copy, nullable) void (^onShowToast)(NSString *message);
 @property (nonatomic, copy, nullable) dispatch_block_t onExpandPanelRequested;
+@property (nonatomic, copy, nullable) dispatch_block_t onInvalidSwapRequested;
 @property (nonatomic, copy, nullable) dispatch_block_t onCloseRequested;
 
 - (void)refreshContent;
@@ -31,6 +32,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)reloadAllData;
 - (void)layoutForContainerSize:(CGSize)size;
 - (void)setPanelVisible:(BOOL)visible;
+- (void)presentInvalidSwapSheetForPinnedAccount;
 
 @end
 

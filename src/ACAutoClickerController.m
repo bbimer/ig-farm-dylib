@@ -222,6 +222,9 @@
         [weakSelf.vaultQuickStrip setActiveVisible:NO inContainerBounds:CGRectZero];
         [weakSelf toggleVaultPanel];
     };
+    self.vaultQuickStrip.onInvalidSwapRequested = ^{
+        [weakSelf.vaultPanel presentInvalidSwapSheetForPinnedAccount];
+    };
     self.vaultQuickStrip.onCloseRequested = ^{
         [weakSelf showToast:@"Шторка скрыта"];
     };

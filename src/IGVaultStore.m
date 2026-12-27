@@ -800,14 +800,18 @@ static NSInteger igv_int(NSDictionary *dict, NSString *key, NSInteger fallback) 
 
 - (void)swapAccountSlot:(IGVaultAccount *)account
             markOldDead:(BOOL)markOldDead
+                oldNote:(nullable NSString *)oldNote
              completion:(nullable void (^)(BOOL ok, IGVaultAccount * _Nullable newAccount, NSString * _Nullable message))completion {
     if (!account) return;
     NSString *path = [NSString stringWithFormat:@"/api/v1/accounts/%ld/swap", (long)account.accountId];
-    NSDictionary *body = @{
+    NSMutableDictionary *body = [@{
         @"clone_id": [self currentCloneId],
         @"clone_label": [self currentCloneLabel],
         @"mark_old_dead": @(markOldDead),
-    };
+    } mutableCopy];
+    if (oldNote.length > 0) {
+        body[@"old_note"] = oldNote;
+    }
 
     __weak typeof(self) weakSelf = self;
     [self performRequestMethod:@"POST" path:path jsonBody:body completion:^(NSDictionary *json, NSString *err) {
@@ -819,6 +823,11 @@ static NSInteger igv_int(NSDictionary *dict, NSString *key, NSInteger fallback) 
         }
         if (markOldDead) {
             account.status = @"dead";
+        }
+        if (oldNote.length > 0) {
+            account.note = account.note.length > 0
+                ? [NSString stringWithFormat:@"%@ | %@", account.note, oldNote]
+                : oldNote;
         }
         account.cloneId = @"";
         account.cloneLabel = @"";

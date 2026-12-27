@@ -100,6 +100,7 @@ NS_ASSUME_NONNULL_BEGIN
            completion:(nullable void (^)(BOOL ok, NSString * _Nullable message))completion;
 - (void)swapAccountSlot:(IGVaultAccount *)account
             markOldDead:(BOOL)markOldDead
+                oldNote:(nullable NSString *)oldNote
              completion:(nullable void (^)(BOOL ok, IGVaultAccount * _Nullable newAccount, NSString * _Nullable message))completion;
 - (void)createTemplateKind:(NSString *)kind
                       pack:(NSString *)pack
