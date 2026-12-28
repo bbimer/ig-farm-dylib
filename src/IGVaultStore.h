@@ -45,9 +45,14 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *kind; // "caption" | "bio"
 @property (nonatomic, copy) NSString *pack;
 @property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *username;
+@property (nonatomic, copy) NSString *hook;
 @property (nonatomic, copy) NSString *body;
 @property (nonatomic, copy) NSString *linkUrl;
+@property (nonatomic, copy) NSString *linkTitle;
 @property (nonatomic, assign) NSInteger useCount;
+@property (nonatomic, assign) NSInteger claimedAccountId;
+@property (nonatomic, copy) NSString *claimedByLogin;
 - (NSDictionary *)toDictionary;
 + (nullable instancetype)fromDictionary:(NSDictionary *)dict;
 @end
@@ -87,6 +92,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)configureWithURL:(NSString *)url accessKey:(NSString *)key groupId:(NSInteger)groupId groupName:(NSString *)groupName;
 
 - (nullable IGVaultAccount *)pinnedAccount;
+- (nullable IGVaultTemplate *)bioForAccount:(nullable IGVaultAccount *)account;
 - (NSArray<NSString *> *)captionPacks;
 - (NSArray<IGVaultTemplate *> *)captionsForPack:(nullable NSString *)pack;
 - (nullable IGVaultTemplate *)nextUnusedCaptionInPack:(nullable NSString *)pack forAccount:(nullable IGVaultAccount *)account;
@@ -103,11 +109,22 @@ NS_ASSUME_NONNULL_BEGIN
             markOldDead:(BOOL)markOldDead
                 oldNote:(nullable NSString *)oldNote
              completion:(nullable void (^)(BOOL ok, IGVaultAccount * _Nullable newAccount, NSString * _Nullable message))completion;
+- (void)renameAccount:(IGVaultAccount *)account
+              toLogin:(NSString *)newLogin
+          bioTemplate:(nullable IGVaultTemplate *)bio
+           completion:(nullable void (^)(BOOL ok, NSString * _Nullable message))completion;
+- (void)claimTemplate:(IGVaultTemplate *)tpl
+           forAccount:(nullable IGVaultAccount *)account
+              unclaim:(BOOL)unclaim
+           completion:(nullable void (^)(BOOL ok, NSString * _Nullable message))completion;
 - (void)createTemplateKind:(NSString *)kind
                       pack:(NSString *)pack
                      title:(NSString *)title
+                  username:(nullable NSString *)username
+                      hook:(nullable NSString *)hook
                       body:(NSString *)body
                    linkUrl:(NSString *)linkUrl
+                 linkTitle:(nullable NSString *)linkTitle
                 completion:(nullable void (^)(BOOL ok, NSString * _Nullable message))completion;
 - (void)deleteTemplate:(IGVaultTemplate *)tpl
             completion:(nullable void (^)(BOOL ok, NSString * _Nullable message))completion;

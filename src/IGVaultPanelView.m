@@ -226,9 +226,10 @@ static const CGFloat kStripHeight = 44.0;
     IGVaultAccount *acc = [store pinnedAccount];
     IGVaultTemplate *cap = [store nextUnusedCaptionInPack:store.activeCaptionPack forAccount:acc];
     if (!cap) { [self emitToast:@"Нет описаний (добавь в боте)"]; return; }
-    NSString *resolved = [IGVaultTOTP resolveSpintax:cap.body];
+    NSString *raw = cap.body.length > 0 ? cap.body : cap.hook;
+    NSString *resolved = [IGVaultTOTP resolveSpintax:raw];
     [store markTemplateUsed:cap forAccount:acc];
-    [self emitToast:igv_injectValue(resolved, [NSString stringWithFormat:@"описание (%@)", cap.pack], NO, self.window)];
+    [self emitToast:igv_injectValue(resolved, [NSString stringWithFormat:@"текст (%@)", cap.pack], NO, self.window)];
 }
 
 - (void)tapSwap {
@@ -262,6 +263,7 @@ static const CGFloat kStripHeight = 44.0;
 
 @property (nonatomic, assign) NSInteger selectedTab;
 @property (nonatomic, assign) NSInteger contentSubTab; // 0 = captions, 1 = bios
+@property (nonatomic, assign) NSInteger stagedCaptionId;
 @property (nonatomic, strong, nullable) NSTimer *totpTimer;
 
 // Live-updated TOTP views on Tab 0
@@ -823,50 +825,131 @@ static const CGFloat kStripHeight = 44.0;
     [row2 addArrangedSubview:[self makeButton:@"⚡ Шторка входа" bg:[UIColor colorWithRed:0.68 green:0.42 blue:0.08 alpha:0.92] target:self action:@selector(tapQuickStrip)]];
     [self.contentStack addArrangedSubview:row2];
 
-    // 4. Next Reels Caption Button
+    // 4. Staged Reels Card (paired Hook for Edits + Caption with tags)
     NSArray<IGVaultTemplate *> *packCaps = [store captionsForPack:store.activeCaptionPack];
     NSInteger unusedCnt = 0;
     for (IGVaultTemplate *c in packCaps) {
         if (![acc.usedTemplateIds containsObject:@(c.templateId)]) unusedCnt++;
     }
     NSString *packTitle = store.activeCaptionPack.length > 0 ? store.activeCaptionPack : @"Все";
-    NSString *capBtnTitle = packCaps.count > 0
-        ? [NSString stringWithFormat:@"Следующее описание Reels (%@: %ld/%lu)", packTitle, (long)unusedCnt, (unsigned long)packCaps.count]
-        : @"Описания Reels (добавь в боте или во вкладке Контент)";
-    UIButton *nextCapBtn = [self makeButton:capBtnTitle
-                                         bg:[UIColor colorWithRed:0.48 green:0.26 blue:0.78 alpha:0.92]
-                                     target:self action:@selector(tapSlotNextCaption)];
-    [self.contentStack addArrangedSubview:nextCapBtn];
+    IGVaultTemplate *staged = [self resolveStagedCaptionForAccount:acc];
 
-    // 5. Quick Bio Row (if Bio kits exist)
-    if (store.bios.count > 0) {
-        IGVaultTemplate *firstBio = store.bios.firstObject;
-        UIView *bioCard = [self makeCard];
-        UIStackView *bStack = [self installStackInCard:bioCard];
-        bStack.spacing = 6.0;
+    UIView *reelCard = [self makeCard];
+    UIStackView *rStack = [self installStackInCard:reelCard];
+    rStack.spacing = 6.0;
 
-        UILabel *bCap = [self makeCaption:[NSString stringWithFormat:@"Быстрое Bio: %@", firstBio.title.length > 0 ? firstBio.title : @"Профиль #1"]];
-        [bStack addArrangedSubview:bCap];
+    UILabel *rHeader = [self makeCaption:packCaps.count > 0
+        ? [NSString stringWithFormat:@"Следующий Reels (%@: %ld/%lu ост.)", packTitle, (long)unusedCnt, (unsigned long)packCaps.count]
+        : @"Описания Reels (добавь в боте или во вкладке Контент)"];
+    [rStack addArrangedSubview:rHeader];
 
-        UIStackView *bBtns = [[UIStackView alloc] init];
-        bBtns.axis = UILayoutConstraintAxisHorizontal;
-        bBtns.spacing = 6.0;
-        bBtns.distribution = UIStackViewDistributionFillEqually;
-        if (firstBio.title.length > 0) {
-            UIButton *bName = [self makeButton:@"Имя" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyName:)];
-            bName.tag = 0;
-            [bBtns addArrangedSubview:bName];
+    if (staged) {
+        if (staged.hook.length > 0) {
+            UILabel *hkLbl = [[UILabel alloc] init];
+            hkLbl.text = [NSString stringWithFormat:@"Хук (Edits): %@", staged.hook];
+            hkLbl.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+            hkLbl.textColor = [UIColor colorWithRed:1.0 green:0.78 blue:0.32 alpha:0.96];
+            hkLbl.numberOfLines = 2;
+            [rStack addArrangedSubview:hkLbl];
         }
-        UIButton *bBody = [self makeButton:@"Био" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyBody:)];
-        bBody.tag = 0;
-        [bBtns addArrangedSubview:bBody];
-        if (firstBio.linkUrl.length > 0) {
-            UIButton *bLink = [self makeButton:@"Ссылка" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyLink:)];
-            bLink.tag = 0;
-            [bBtns addArrangedSubview:bLink];
+        if (staged.body.length > 0) {
+            UILabel *bdLbl = [[UILabel alloc] init];
+            bdLbl.text = staged.body;
+            bdLbl.font = [UIFont systemFontOfSize:12];
+            bdLbl.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.88];
+            bdLbl.numberOfLines = 2;
+            [rStack addArrangedSubview:bdLbl];
         }
-        [bStack addArrangedSubview:bBtns];
-        [self.contentStack addArrangedSubview:bioCard];
+
+        UIStackView *rBtns = [[UIStackView alloc] init];
+        rBtns.axis = UILayoutConstraintAxisHorizontal;
+        rBtns.spacing = 6.0;
+        if (staged.hook.length > 0) {
+            UIButton *hkBtn = [self makeButton:@"Хук (Edits)" bg:[UIColor colorWithRed:0.78 green:0.46 blue:0.08 alpha:0.92] target:self action:@selector(tapSlotStagedHook)];
+            [rBtns addArrangedSubview:hkBtn];
+        }
+        if (staged.body.length > 0) {
+            UIButton *cpBtn = [self makeButton:@"Подпись" bg:[UIColor colorWithRed:0.48 green:0.26 blue:0.78 alpha:0.92] target:self action:@selector(tapSlotStagedBody)];
+            [rBtns addArrangedSubview:cpBtn];
+        }
+        UIButton *rollBtn = [self makeButton:@"↻" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapSlotRollNextCaption)];
+        [rollBtn.widthAnchor constraintEqualToConstant:38].active = YES;
+        [rBtns addArrangedSubview:rollBtn];
+        [rStack addArrangedSubview:rBtns];
+    }
+    [self.contentStack addArrangedSubview:reelCard];
+
+    // 5. Smart Bio / Profile Setup Card (claims unclaimed persona & syncs @username rename!)
+    IGVaultTemplate *smartBio = [store bioForAccount:acc];
+    if (smartBio) {
+        NSUInteger bioIdx = [store.bios indexOfObject:smartBio];
+        if (bioIdx != NSNotFound) {
+            BOOL bioMine = (smartBio.claimedAccountId == acc.accountId);
+            BOOL bioBusyOther = (smartBio.claimedAccountId > 0 && !bioMine);
+
+            UIView *bioCard = [self makeCard];
+            if (bioMine) {
+                bioCard.layer.borderWidth = 1.0;
+                bioCard.layer.borderColor = [UIColor colorWithRed:0.22 green:0.78 blue:0.46 alpha:0.5].CGColor;
+            }
+            UIStackView *bStack = [self installStackInCard:bioCard];
+            bStack.spacing = 6.0;
+
+            NSString *unamePart = smartBio.username.length > 0 ? [NSString stringWithFormat:@" (@%@)", smartBio.username] : @"";
+            NSString *statusPart = bioMine ? @" [★ этот акк]" : (bioBusyOther ? [NSString stringWithFormat:@" [занят @%@]", smartBio.claimedByLogin] : @" [свободен]");
+            UILabel *bCap = [self makeCaption:[NSString stringWithFormat:@"Профиль: %@%@%@",
+                                               smartBio.title.length > 0 ? smartBio.title : @"Bio",
+                                               unamePart,
+                                               statusPart]];
+            [bStack addArrangedSubview:bCap];
+
+            UIStackView *bRow1 = [[UIStackView alloc] init];
+            bRow1.axis = UILayoutConstraintAxisHorizontal;
+            bRow1.spacing = 5.0;
+            bRow1.distribution = UIStackViewDistributionFillEqually;
+            if (smartBio.title.length > 0) {
+                UIButton *bName = [self makeButton:@"Имя" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyName:)];
+                bName.tag = (NSInteger)bioIdx;
+                [bRow1 addArrangedSubview:bName];
+            }
+            if (smartBio.username.length > 0) {
+                UIButton *bUser = [self makeButton:@"@Ник" bg:[UIColor colorWithRed:0.0 green:0.52 blue:0.84 alpha:0.85] target:self action:@selector(tapBioCopyUsername:)];
+                bUser.tag = (NSInteger)bioIdx;
+                [bRow1 addArrangedSubview:bUser];
+            }
+            UIButton *bBody = [self makeButton:@"Био" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyBody:)];
+            bBody.tag = (NSInteger)bioIdx;
+            [bRow1 addArrangedSubview:bBody];
+            [bStack addArrangedSubview:bRow1];
+
+            if (smartBio.linkUrl.length > 0 || smartBio.linkTitle.length > 0) {
+                UIStackView *bRow2 = [[UIStackView alloc] init];
+                bRow2.axis = UILayoutConstraintAxisHorizontal;
+                bRow2.spacing = 5.0;
+                bRow2.distribution = UIStackViewDistributionFillEqually;
+                if (smartBio.linkUrl.length > 0) {
+                    UIButton *bLink = [self makeButton:@"Ссылка" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyLink:)];
+                    bLink.tag = (NSInteger)bioIdx;
+                    [bRow2 addArrangedSubview:bLink];
+                }
+                if (smartBio.linkTitle.length > 0) {
+                    UIButton *bLT = [self makeButton:@"Заг. ссылки" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyLinkTitle:)];
+                    bLT.tag = (NSInteger)bioIdx;
+                    [bRow2 addArrangedSubview:bLT];
+                }
+                [bStack addArrangedSubview:bRow2];
+            }
+
+            if (smartBio.username.length > 0 && ![[acc.login lowercaseString] isEqualToString:[smartBio.username lowercaseString]]) {
+                UIButton *renBtn = [self makeButton:[NSString stringWithFormat:@"Сменил ник -> @%@ в боте", smartBio.username]
+                                                 bg:[UIColor colorWithRed:0.16 green:0.65 blue:0.36 alpha:0.9]
+                                             target:self action:@selector(tapBioApplyRename:)];
+                renBtn.tag = (NSInteger)bioIdx;
+                [bStack addArrangedSubview:renBtn];
+            }
+
+            [self.contentStack addArrangedSubview:bioCard];
+        }
     }
 
     // 6. Status & Slot Swap Controls
@@ -1054,7 +1137,7 @@ static const CGFloat kStripHeight = 44.0;
     for (NSUInteger i = 0; i < items.count; i++) {
         IGVaultTemplate *cap = items[i];
         BOOL usedOnPinned = (pinned && [pinned.usedTemplateIds containsObject:@(cap.templateId)]);
-        BOOL hasSpin = [IGVaultTOTP containsSpintax:cap.body];
+        BOOL hasSpin = [IGVaultTOTP containsSpintax:cap.body] || [IGVaultTOTP containsSpintax:cap.hook];
 
         UIView *card = [self makeCard];
         UIStackView *st = [self installStackInCard:card];
@@ -1062,6 +1145,7 @@ static const CGFloat kStripHeight = 44.0;
 
         NSMutableArray<NSString *> *badges = [NSMutableArray array];
         [badges addObject:cap.pack];
+        if (cap.title.length > 0) [badges addObject:cap.title];
         if (hasSpin) [badges addObject:@"Spintax"];
         if (usedOnPinned) [badges addObject:@"исп. на этом акке"];
         else if (cap.useCount > 0) [badges addObject:[NSString stringWithFormat:@"всего %ld", (long)cap.useCount]];
@@ -1070,37 +1154,59 @@ static const CGFloat kStripHeight = 44.0;
         if (usedOnPinned) meta.textColor = [UIColor colorWithRed:1.0 green:0.74 blue:0.30 alpha:0.9];
         [st addArrangedSubview:meta];
 
-        UILabel *bodyLbl = [[UILabel alloc] init];
-        bodyLbl.text = cap.body;
-        bodyLbl.font = [UIFont systemFontOfSize:13];
-        bodyLbl.textColor = usedOnPinned ? [[UIColor whiteColor] colorWithAlphaComponent:0.6] : [UIColor whiteColor];
-        bodyLbl.numberOfLines = 4;
-        [st addArrangedSubview:bodyLbl];
+        if (cap.hook.length > 0) {
+            UILabel *hkLbl = [[UILabel alloc] init];
+            hkLbl.text = [NSString stringWithFormat:@"Хук (Edits): %@", cap.hook];
+            hkLbl.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+            hkLbl.textColor = usedOnPinned
+                ? [UIColor colorWithRed:1.0 green:0.78 blue:0.32 alpha:0.55]
+                : [UIColor colorWithRed:1.0 green:0.78 blue:0.32 alpha:0.98];
+            hkLbl.numberOfLines = 3;
+            [st addArrangedSubview:hkLbl];
+        }
+
+        if (cap.body.length > 0) {
+            UILabel *bodyLbl = [[UILabel alloc] init];
+            bodyLbl.text = cap.body;
+            bodyLbl.font = [UIFont systemFontOfSize:12.5];
+            bodyLbl.textColor = usedOnPinned ? [[UIColor whiteColor] colorWithAlphaComponent:0.55] : [UIColor whiteColor];
+            bodyLbl.numberOfLines = 4;
+            [st addArrangedSubview:bodyLbl];
+        }
 
         UIStackView *btns = [[UIStackView alloc] init];
         btns.axis = UILayoutConstraintAxisHorizontal;
         btns.spacing = 6.0;
 
-        UIButton *useBtn = [self makeButton:hasSpin ? @"Сгенерировать и вставить" : @"Вставить / Копировать"
-                                         bg:[UIColor colorWithRed:0.0 green:0.52 blue:0.84 alpha:0.9]
-                                     target:self action:@selector(tapUseCaptionAtIndex:)];
-        useBtn.tag = (NSInteger)i;
-        [useBtn setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+        if (cap.hook.length > 0) {
+            UIButton *hkBtn = [self makeButton:@"Хук"
+                                            bg:[UIColor colorWithRed:0.78 green:0.46 blue:0.08 alpha:0.92]
+                                        target:self action:@selector(tapUseHookAtIndex:)];
+            hkBtn.tag = (NSInteger)i;
+            [btns addArrangedSubview:hkBtn];
+        }
+        if (cap.body.length > 0) {
+            UIButton *useBtn = [self makeButton:(cap.hook.length > 0 ? @"Подпись" : (hasSpin ? @"Сгенерировать" : @"Вставить / Копир."))
+                                             bg:[UIColor colorWithRed:0.0 green:0.52 blue:0.84 alpha:0.9]
+                                         target:self action:@selector(tapUseCaptionAtIndex:)];
+            useBtn.tag = (NSInteger)i;
+            [useBtn setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+            [btns addArrangedSubview:useBtn];
+        }
 
         UIButton *delBtn = [self makeButton:@"✕" bg:[UIColor colorWithRed:0.78 green:0.20 blue:0.20 alpha:0.8] target:self action:@selector(tapDeleteCaptionAtIndex:)];
         delBtn.tag = (NSInteger)i;
-        [delBtn.widthAnchor constraintEqualToConstant:40].active = YES;
-
-        [btns addArrangedSubview:useBtn];
+        [delBtn.widthAnchor constraintEqualToConstant:38].active = YES;
         [btns addArrangedSubview:delBtn];
-        [st addArrangedSubview:btns];
 
+        [st addArrangedSubview:btns];
         [self.contentStack addArrangedSubview:card];
     }
 }
 
 - (void)buildBiosSection {
     IGVaultStore *store = [IGVaultStore sharedStore];
+    IGVaultAccount *pinned = [store pinnedAccount];
 
     UIButton *addBtn = [self makeButton:@"+ Добавить заготовку Bio"
                                      bg:[UIColor colorWithRed:0.16 green:0.65 blue:0.36 alpha:0.9]
@@ -1114,54 +1220,112 @@ static const CGFloat kStripHeight = 44.0;
 
     for (NSUInteger i = 0; i < store.bios.count; i++) {
         IGVaultTemplate *bio = store.bios[i];
+        BOOL isMine = (pinned && bio.claimedAccountId == pinned.accountId);
+        BOOL isTakenOther = (bio.claimedAccountId > 0 && !isMine);
+
         UIView *card = [self makeCard];
+        if (isMine) {
+            card.layer.borderWidth = 1.2;
+            card.layer.borderColor = [UIColor colorWithRed:0.22 green:0.82 blue:0.48 alpha:0.85].CGColor;
+        } else if (isTakenOther) {
+            card.layer.borderWidth = 0.8;
+            card.layer.borderColor = [UIColor colorWithRed:1.0 green:0.65 blue:0.15 alpha:0.45].CGColor;
+        }
         UIStackView *st = [self installStackInCard:card];
         st.spacing = 6.0;
 
+        NSString *unamePart = bio.username.length > 0 ? [NSString stringWithFormat:@" (@%@)", bio.username] : @"";
+        NSString *badge = isMine ? @"★ ЭТОТ АКК" : (isTakenOther ? [NSString stringWithFormat:@"● занят @%@", bio.claimedByLogin] : @"○ свободен");
         UILabel *tLbl = [[UILabel alloc] init];
-        tLbl.text = bio.title.length > 0 ? bio.title : [NSString stringWithFormat:@"Профиль #%lu", (unsigned long)(i + 1)];
-        tLbl.font = [UIFont boldSystemFontOfSize:14];
-        tLbl.textColor = [UIColor whiteColor];
+        tLbl.text = [NSString stringWithFormat:@"%@%@  [%@]",
+                     bio.title.length > 0 ? bio.title : [NSString stringWithFormat:@"Профиль #%lu", (unsigned long)(i + 1)],
+                     unamePart,
+                     badge];
+        tLbl.font = [UIFont boldSystemFontOfSize:13.5];
+        tLbl.textColor = isMine
+            ? [UIColor colorWithRed:0.32 green:0.92 blue:0.56 alpha:1.0]
+            : (isTakenOther ? [[UIColor whiteColor] colorWithAlphaComponent:0.55] : [UIColor whiteColor]);
+        tLbl.adjustsFontSizeToFitWidth = YES;
+        tLbl.minimumScaleFactor = 0.78;
         [st addArrangedSubview:tLbl];
 
         UILabel *bLbl = [[UILabel alloc] init];
         bLbl.text = bio.body;
-        bLbl.font = [UIFont systemFontOfSize:12.5];
-        bLbl.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.88];
+        bLbl.font = [UIFont systemFontOfSize:12];
+        bLbl.textColor = [[UIColor whiteColor] colorWithAlphaComponent:isTakenOther ? 0.50 : 0.88];
         bLbl.numberOfLines = 4;
         [st addArrangedSubview:bLbl];
 
-        if (bio.linkUrl.length > 0) {
-            UILabel *lLbl = [self makeCaption:[NSString stringWithFormat:@"Ссылка: %@", bio.linkUrl]];
-            lLbl.textColor = [UIColor colorWithRed:0.42 green:0.82 blue:1.0 alpha:0.95];
+        if (bio.linkUrl.length > 0 || bio.linkTitle.length > 0) {
+            NSString *lt = bio.linkTitle.length > 0 ? [NSString stringWithFormat:@" (%@)", bio.linkTitle] : @"";
+            UILabel *lLbl = [self makeCaption:[NSString stringWithFormat:@"Ссылка: %@%@", bio.linkUrl.length > 0 ? bio.linkUrl : @"-", lt]];
+            lLbl.textColor = [UIColor colorWithRed:0.42 green:0.82 blue:1.0 alpha:isTakenOther ? 0.55 : 0.95];
             [st addArrangedSubview:lLbl];
         }
 
-        UIStackView *btns = [[UIStackView alloc] init];
-        btns.axis = UILayoutConstraintAxisHorizontal;
-        btns.spacing = 5.0;
-
+        // Row 1: Copy/Inject fields
+        UIStackView *row1 = [[UIStackView alloc] init];
+        row1.axis = UILayoutConstraintAxisHorizontal;
+        row1.spacing = 5.0;
+        row1.distribution = UIStackViewDistributionFillEqually;
         if (bio.title.length > 0) {
             UIButton *nBtn = [self makeButton:@"Имя" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyName:)];
             nBtn.tag = (NSInteger)i;
-            [btns addArrangedSubview:nBtn];
+            [row1 addArrangedSubview:nBtn];
         }
-        UIButton *cBtn = [self makeButton:@"Био" bg:[UIColor colorWithRed:0.0 green:0.52 blue:0.84 alpha:0.9] target:self action:@selector(tapBioCopyBody:)];
+        if (bio.username.length > 0) {
+            UIButton *unBtn = [self makeButton:@"@Ник" bg:[UIColor colorWithRed:0.0 green:0.52 blue:0.84 alpha:0.85] target:self action:@selector(tapBioCopyUsername:)];
+            unBtn.tag = (NSInteger)i;
+            [row1 addArrangedSubview:unBtn];
+        }
+        UIButton *cBtn = [self makeButton:@"Био" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyBody:)];
         cBtn.tag = (NSInteger)i;
-        [btns addArrangedSubview:cBtn];
+        [row1 addArrangedSubview:cBtn];
+        [st addArrangedSubview:row1];
 
-        if (bio.linkUrl.length > 0) {
-            UIButton *uBtn = [self makeButton:@"Ссылка" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyLink:)];
-            uBtn.tag = (NSInteger)i;
-            [btns addArrangedSubview:uBtn];
+        // Row 2 (optional): Link & Link Title
+        if (bio.linkUrl.length > 0 || bio.linkTitle.length > 0) {
+            UIStackView *row2 = [[UIStackView alloc] init];
+            row2.axis = UILayoutConstraintAxisHorizontal;
+            row2.spacing = 5.0;
+            row2.distribution = UIStackViewDistributionFillEqually;
+            if (bio.linkUrl.length > 0) {
+                UIButton *uBtn = [self makeButton:@"Ссылка" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyLink:)];
+                uBtn.tag = (NSInteger)i;
+                [row2 addArrangedSubview:uBtn];
+            }
+            if (bio.linkTitle.length > 0) {
+                UIButton *ltBtn = [self makeButton:@"Заг. ссылки" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyLinkTitle:)];
+                ltBtn.tag = (NSInteger)i;
+                [row2 addArrangedSubview:ltBtn];
+            }
+            [st addArrangedSubview:row2];
         }
 
+        // Row 3: Claim / Rename / Delete
+        UIStackView *row3 = [[UIStackView alloc] init];
+        row3.axis = UILayoutConstraintAxisHorizontal;
+        row3.spacing = 5.0;
+        if (isMine || isTakenOther) {
+            UIButton *unclBtn = [self makeButton:@"Освободить" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.13] target:self action:@selector(tapBioUnclaim:)];
+            unclBtn.tag = (NSInteger)i;
+            [row3 addArrangedSubview:unclBtn];
+        } else {
+            UIButton *clBtn = [self makeButton:@"Занять" bg:[UIColor colorWithRed:0.16 green:0.65 blue:0.36 alpha:0.9] target:self action:@selector(tapBioClaim:)];
+            clBtn.tag = (NSInteger)i;
+            [row3 addArrangedSubview:clBtn];
+        }
+        if (bio.username.length > 0 && pinned && ![[pinned.login lowercaseString] isEqualToString:[bio.username lowercaseString]]) {
+            UIButton *renBtn = [self makeButton:@"Ник -> в бот" bg:[UIColor colorWithRed:0.45 green:0.25 blue:0.78 alpha:0.9] target:self action:@selector(tapBioApplyRename:)];
+            renBtn.tag = (NSInteger)i;
+            [row3 addArrangedSubview:renBtn];
+        }
         UIButton *dBtn = [self makeButton:@"✕" bg:[UIColor colorWithRed:0.78 green:0.20 blue:0.20 alpha:0.8] target:self action:@selector(tapDeleteBioAtIndex:)];
         dBtn.tag = (NSInteger)i;
         [dBtn.widthAnchor constraintEqualToConstant:38].active = YES;
-        [btns addArrangedSubview:dBtn];
+        [row3 addArrangedSubview:dBtn];
 
-        [st addArrangedSubview:btns];
+        [st addArrangedSubview:row3];
         [self.contentStack addArrangedSubview:card];
     }
 }
@@ -1259,18 +1423,70 @@ static const CGFloat kStripHeight = 44.0;
     [self emitToast:igv_injectValue(code, [NSString stringWithFormat:@"2FA %@ (%lds)", code, (long)rem], YES, self.window)];
 }
 
-- (void)tapSlotNextCaption {
+- (nullable IGVaultTemplate *)resolveStagedCaptionForAccount:(nullable IGVaultAccount *)acc {
+    IGVaultStore *store = [IGVaultStore sharedStore];
+    NSArray<IGVaultTemplate *> *pool = [store captionsForPack:store.activeCaptionPack];
+    if (pool.count == 0) pool = store.captions;
+    if (pool.count == 0) return nil;
+
+    if (self.stagedCaptionId > 0) {
+        for (IGVaultTemplate *c in pool) {
+            if (c.templateId == self.stagedCaptionId) return c;
+        }
+    }
+    IGVaultTemplate *picked = [store nextUnusedCaptionInPack:store.activeCaptionPack forAccount:acc];
+    self.stagedCaptionId = picked ? picked.templateId : 0;
+    return picked;
+}
+
+- (void)tapSlotStagedHook {
     IGVaultStore *store = [IGVaultStore sharedStore];
     IGVaultAccount *acc = [store pinnedAccount];
-    IGVaultTemplate *cap = [store nextUnusedCaptionInPack:store.activeCaptionPack forAccount:acc];
-    if (!cap) {
-        [self emitToast:@"Нет описаний - добавь во вкладке Контент или в боте"];
-        return;
+    IGVaultTemplate *cap = [self resolveStagedCaptionForAccount:acc];
+    if (!cap || cap.hook.length == 0) { [self emitToast:@"Нет хука"]; return; }
+    NSString *resolved = [IGVaultTOTP resolveSpintax:cap.hook];
+    if (cap.body.length == 0) {
+        [store markTemplateUsed:cap forAccount:acc];
+        self.stagedCaptionId = 0;
+        [self reloadAllData];
     }
-    NSString *resolved = [IGVaultTOTP resolveSpintax:cap.body];
+    [self emitToast:igv_injectValue(resolved, @"Хук (Edits)", NO, self.window)];
+}
+
+- (void)tapSlotStagedBody {
+    IGVaultStore *store = [IGVaultStore sharedStore];
+    IGVaultAccount *acc = [store pinnedAccount];
+    IGVaultTemplate *cap = [self resolveStagedCaptionForAccount:acc];
+    if (!cap) { [self emitToast:@"Нет описаний"]; return; }
+    NSString *raw = cap.body.length > 0 ? cap.body : cap.hook;
+    NSString *resolved = [IGVaultTOTP resolveSpintax:raw];
     [store markTemplateUsed:cap forAccount:acc];
-    [self emitToast:igv_injectValue(resolved, [NSString stringWithFormat:@"описание (%@)", cap.pack], NO, self.window)];
+    self.stagedCaptionId = 0;
+    [self emitToast:igv_injectValue(resolved, [NSString stringWithFormat:@"Подпись (%@)", cap.pack], NO, self.window)];
     [self reloadAllData];
+}
+
+- (void)tapSlotRollNextCaption {
+    IGVaultStore *store = [IGVaultStore sharedStore];
+    IGVaultAccount *acc = [store pinnedAccount];
+    NSArray<IGVaultTemplate *> *pool = [store captionsForPack:store.activeCaptionPack];
+    if (pool.count == 0) pool = store.captions;
+    if (pool.count == 0) return;
+
+    NSInteger currentId = self.stagedCaptionId;
+    IGVaultTemplate *picked = nil;
+    for (int tries = 0; tries < 8; tries++) {
+        IGVaultTemplate *cand = [store nextUnusedCaptionInPack:store.activeCaptionPack forAccount:acc];
+        if (!cand) break;
+        picked = cand;
+        if (cand.templateId != currentId || pool.count <= 1) break;
+    }
+    self.stagedCaptionId = picked ? picked.templateId : 0;
+    [self reloadAllData];
+}
+
+- (void)tapSlotNextCaption {
+    [self tapSlotStagedBody];
 }
 
 - (void)presentStatusPickerForAccount:(IGVaultAccount *)acc {
@@ -1491,14 +1707,28 @@ static const CGFloat kStripHeight = 44.0;
     [self presentAlert:sheet];
 }
 
+- (void)tapUseHookAtIndex:(UIButton *)btn {
+    IGVaultStore *store = [IGVaultStore sharedStore];
+    NSArray<IGVaultTemplate *> *items = [store captionsForPack:store.activeCaptionPack];
+    if (btn.tag < 0 || btn.tag >= (NSInteger)items.count) return;
+    IGVaultTemplate *cap = items[btn.tag];
+    NSString *resolved = [IGVaultTOTP resolveSpintax:cap.hook];
+    if (cap.body.length == 0) {
+        [store markTemplateUsed:cap forAccount:[store pinnedAccount]];
+        [self reloadAllData];
+    }
+    [self emitToast:igv_injectValue(resolved, @"Хук (Edits)", NO, self.window)];
+}
+
 - (void)tapUseCaptionAtIndex:(UIButton *)btn {
     IGVaultStore *store = [IGVaultStore sharedStore];
     NSArray<IGVaultTemplate *> *items = [store captionsForPack:store.activeCaptionPack];
     if (btn.tag < 0 || btn.tag >= (NSInteger)items.count) return;
     IGVaultTemplate *cap = items[btn.tag];
-    NSString *resolved = [IGVaultTOTP resolveSpintax:cap.body];
+    NSString *raw = cap.body.length > 0 ? cap.body : cap.hook;
+    NSString *resolved = [IGVaultTOTP resolveSpintax:raw];
     [store markTemplateUsed:cap forAccount:[store pinnedAccount]];
-    [self emitToast:igv_injectValue(resolved, @"описание Reels", NO, self.window)];
+    [self emitToast:igv_injectValue(resolved, @"Подпись Reels", NO, self.window)];
     [self reloadAllData];
 }
 
@@ -1520,16 +1750,19 @@ static const CGFloat kStripHeight = 44.0;
     if (!store.isConfigured) { [self emitToast:@"Сначала подключи VPS"]; return; }
 
     __weak typeof(self) weakSelf = self;
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Новое описание Reels"
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Новая связка Reels"
                                                                    message:@"Поддерживается Spintax {a|b|c}"
                                                             preferredStyle:UIAlertControllerStyleAlert];
     __weak UIAlertController *weakAlert = alert;
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"Пак (например US Promo)";
+        tf.placeholder = @"Пак (например Pirate Token)";
         tf.text = store.activeCaptionPack.length > 0 ? store.activeCaptionPack : @"Общие";
     }];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"Текст описания";
+        tf.placeholder = @"Хук в Edits (опционально)";
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"Подпись под Reels с тегами";
     }];
     [alert addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
         (void)a;
@@ -1539,10 +1772,11 @@ static const CGFloat kStripHeight = 44.0;
         (void)a;
         NSArray<UITextField *> *fields = weakAlert.textFields;
         NSString *pack = fields.count > 0 ? (fields[0].text ?: @"Общие") : @"Общие";
-        NSString *body = fields.count > 1 ? (fields[1].text ?: @"") : @"";
+        NSString *hook = fields.count > 1 ? (fields[1].text ?: @"") : @"";
+        NSString *body = fields.count > 2 ? (fields[2].text ?: @"") : @"";
         [weakSelf restoreHostKeyWindow];
-        if (body.length == 0) return;
-        [store createTemplateKind:@"caption" pack:pack title:@"" body:body linkUrl:@"" completion:^(BOOL ok, NSString *msg) {
+        if (body.length == 0 && hook.length == 0) return;
+        [store createTemplateKind:@"caption" pack:pack title:@"" username:nil hook:hook body:body linkUrl:@"" linkTitle:nil completion:^(BOOL ok, NSString *msg) {
             (void)ok;
             [weakSelf reloadAllData];
             if (msg.length > 0) [weakSelf emitToast:msg];
@@ -1559,6 +1793,13 @@ static const CGFloat kStripHeight = 44.0;
     [self emitToast:igv_injectValue(resolved, @"имя профиля", YES, self.window)];
 }
 
+- (void)tapBioCopyUsername:(UIButton *)btn {
+    IGVaultStore *store = [IGVaultStore sharedStore];
+    if (btn.tag < 0 || btn.tag >= (NSInteger)store.bios.count) return;
+    IGVaultTemplate *bio = store.bios[btn.tag];
+    [self emitToast:igv_injectValue(bio.username, [NSString stringWithFormat:@"@%@", bio.username], YES, self.window)];
+}
+
 - (void)tapBioCopyBody:(UIButton *)btn {
     IGVaultStore *store = [IGVaultStore sharedStore];
     if (btn.tag < 0 || btn.tag >= (NSInteger)store.bios.count) return;
@@ -1573,6 +1814,68 @@ static const CGFloat kStripHeight = 44.0;
     if (btn.tag < 0 || btn.tag >= (NSInteger)store.bios.count) return;
     IGVaultTemplate *bio = store.bios[btn.tag];
     [self emitToast:igv_injectValue(bio.linkUrl, @"ссылка Bio", YES, self.window)];
+}
+
+- (void)tapBioCopyLinkTitle:(UIButton *)btn {
+    IGVaultStore *store = [IGVaultStore sharedStore];
+    if (btn.tag < 0 || btn.tag >= (NSInteger)store.bios.count) return;
+    IGVaultTemplate *bio = store.bios[btn.tag];
+    [self emitToast:igv_injectValue(bio.linkTitle, @"заголовок ссылки", YES, self.window)];
+}
+
+- (void)tapBioClaim:(UIButton *)btn {
+    IGVaultStore *store = [IGVaultStore sharedStore];
+    IGVaultAccount *acc = [store pinnedAccount];
+    if (!acc) { [self emitToast:@"Сначала закрепи аккаунт"]; return; }
+    if (btn.tag < 0 || btn.tag >= (NSInteger)store.bios.count) return;
+    IGVaultTemplate *bio = store.bios[btn.tag];
+    __weak typeof(self) weakSelf = self;
+    [store claimTemplate:bio forAccount:acc unclaim:NO completion:^(BOOL ok, NSString *msg) {
+        (void)ok;
+        [weakSelf reloadAllData];
+        if (msg.length > 0) [weakSelf emitToast:msg];
+    }];
+}
+
+- (void)tapBioUnclaim:(UIButton *)btn {
+    IGVaultStore *store = [IGVaultStore sharedStore];
+    if (btn.tag < 0 || btn.tag >= (NSInteger)store.bios.count) return;
+    IGVaultTemplate *bio = store.bios[btn.tag];
+    __weak typeof(self) weakSelf = self;
+    [store claimTemplate:bio forAccount:nil unclaim:YES completion:^(BOOL ok, NSString *msg) {
+        (void)ok;
+        [weakSelf reloadAllData];
+        if (msg.length > 0) [weakSelf emitToast:msg];
+    }];
+}
+
+- (void)tapBioApplyRename:(UIButton *)btn {
+    IGVaultStore *store = [IGVaultStore sharedStore];
+    IGVaultAccount *acc = [store pinnedAccount];
+    if (!acc) { [self emitToast:@"Сначала закрепи аккаунт"]; return; }
+    if (btn.tag < 0 || btn.tag >= (NSInteger)store.bios.count) return;
+    IGVaultTemplate *bio = store.bios[btn.tag];
+    if (bio.username.length == 0) return;
+
+    __weak typeof(self) weakSelf = self;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Обновить @ник в боте?"
+                                                                   message:[NSString stringWithFormat:@"@%@ -> @%@\nПрофиль «%@» закрепится за этим аккаунтом, и чекер статы продолжит его видеть.",
+                                                                            acc.login, bio.username, bio.title.length > 0 ? bio.title : bio.username]
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
+        (void)a;
+        [weakSelf restoreHostKeyWindow];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Обновить в боте" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        [weakSelf restoreHostKeyWindow];
+        [store renameAccount:acc toLogin:bio.username bioTemplate:bio completion:^(BOOL ok, NSString *msg) {
+            (void)ok;
+            [weakSelf reloadAllData];
+            if (msg.length > 0) [weakSelf emitToast:msg];
+        }];
+    }]];
+    [self presentAlert:alert];
 }
 
 - (void)tapDeleteBioAtIndex:(UIButton *)btn {
@@ -1597,7 +1900,11 @@ static const CGFloat kStripHeight = 44.0;
                                                             preferredStyle:UIAlertControllerStyleAlert];
     __weak UIAlertController *weakAlert = alert;
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"Имя профиля (напр. Daily Clips)";
+        tf.placeholder = @"Имя профиля (напр. Chloe)";
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"@username (напр. chloe.fnx)";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
     }];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = @"Текст Bio";
@@ -1614,11 +1921,12 @@ static const CGFloat kStripHeight = 44.0;
         (void)a;
         NSArray<UITextField *> *fields = weakAlert.textFields;
         NSString *title = fields.count > 0 ? (fields[0].text ?: @"") : @"";
-        NSString *body = fields.count > 1 ? (fields[1].text ?: @"") : @"";
-        NSString *link = fields.count > 2 ? (fields[2].text ?: @"") : @"";
+        NSString *uname = fields.count > 1 ? (fields[1].text ?: @"") : @"";
+        NSString *body  = fields.count > 2 ? (fields[2].text ?: @"") : @"";
+        NSString *link  = fields.count > 3 ? (fields[3].text ?: @"") : @"";
         [weakSelf restoreHostKeyWindow];
         if (body.length == 0) return;
-        [store createTemplateKind:@"bio" pack:@"Профили" title:title body:body linkUrl:link completion:^(BOOL ok, NSString *msg) {
+        [store createTemplateKind:@"bio" pack:@"Профили" title:title username:uname hook:nil body:body linkUrl:link linkTitle:nil completion:^(BOOL ok, NSString *msg) {
             (void)ok;
             [weakSelf reloadAllData];
             if (msg.length > 0) [weakSelf emitToast:msg];

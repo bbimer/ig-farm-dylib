@@ -127,9 +127,14 @@ static NSInteger igv_int(NSDictionary *dict, NSString *key, NSInteger fallback) 
         @"kind": self.kind ?: @"caption",
         @"pack": self.pack ?: @"Общие",
         @"title": self.title ?: @"",
+        @"username": self.username ?: @"",
+        @"hook": self.hook ?: @"",
         @"body": self.body ?: @"",
         @"link_url": self.linkUrl ?: @"",
+        @"link_title": self.linkTitle ?: @"",
         @"use_count": @(self.useCount),
+        @"claimed_account_id": @(self.claimedAccountId),
+        @"claimed_by_login": self.claimedByLogin ?: @"",
     };
 }
 
@@ -140,10 +145,15 @@ static NSInteger igv_int(NSDictionary *dict, NSString *key, NSInteger fallback) 
     t.kind = igv_str(dict, @"kind", @"caption");
     t.pack = igv_str(dict, @"pack", @"Общие");
     t.title = igv_str(dict, @"title", @"");
+    t.username = igv_str(dict, @"username", @"");
+    t.hook = igv_str(dict, @"hook", @"");
     t.body = igv_str(dict, @"body", @"");
     t.linkUrl = igv_str(dict, @"link_url", @"");
+    t.linkTitle = igv_str(dict, @"link_title", @"");
     t.useCount = igv_int(dict, @"use_count", 0);
-    return (t.templateId > 0 && t.body.length > 0) ? t : nil;
+    t.claimedAccountId = igv_int(dict, @"claimed_account_id", 0);
+    t.claimedByLogin = igv_str(dict, @"claimed_by_login", @"");
+    return (t.templateId > 0 && (t.body.length > 0 || t.hook.length > 0)) ? t : nil;
 }
 
 @end
@@ -449,6 +459,26 @@ static NSInteger igv_int(NSDictionary *dict, NSString *key, NSInteger fallback) 
         }
     }
     return nil;
+}
+
+- (nullable IGVaultTemplate *)bioForAccount:(nullable IGVaultAccount *)account {
+    if (self.mBios.count == 0) return nil;
+    if (account) {
+        for (IGVaultTemplate *b in self.mBios) {
+            if (b.claimedAccountId == account.accountId) return b;
+        }
+        // Also match if username already matches account.login
+        NSString *low = [account.login lowercaseString];
+        for (IGVaultTemplate *b in self.mBios) {
+            if (b.username.length > 0 && [[b.username lowercaseString] isEqualToString:low]) {
+                return b;
+            }
+        }
+    }
+    for (IGVaultTemplate *b in self.mBios) {
+        if (b.claimedAccountId == 0) return b;
+    }
+    return self.mBios.firstObject;
 }
 
 - (NSArray<NSString *> *)captionPacks {
@@ -875,18 +905,110 @@ static NSInteger igv_int(NSDictionary *dict, NSString *key, NSInteger fallback) 
     }];
 }
 
+- (void)renameAccount:(IGVaultAccount *)account
+              toLogin:(NSString *)newLogin
+          bioTemplate:(nullable IGVaultTemplate *)bio
+           completion:(nullable void (^)(BOOL ok, NSString * _Nullable message))completion {
+    if (!account) return;
+    NSString *clean = [[newLogin stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+                       stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"@"]];
+    if (clean.length == 0) {
+        if (completion) completion(NO, @"Пустой логин");
+        return;
+    }
+    NSString *path = [NSString stringWithFormat:@"/api/v1/accounts/%ld/rename", (long)account.accountId];
+    NSMutableDictionary *body = [@{@"login": clean} mutableCopy];
+    if (bio && bio.templateId > 0) {
+        body[@"bio_template_id"] = @(bio.templateId);
+    }
+
+    __weak typeof(self) weakSelf = self;
+    [self performRequestMethod:@"POST" path:path jsonBody:body completion:^(NSDictionary *json, NSString *err) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        if (err || ![json[@"ok"] boolValue]) {
+            if (completion) completion(NO, err ?: @"Ошибка смены ника");
+            return;
+        }
+        IGVaultAccount *fresh = [IGVaultAccount fromDictionary:json[@"account"]];
+        if (fresh) {
+            [self replaceAccountInLocalList:fresh];
+        } else {
+            account.login = clean;
+        }
+        if (bio) {
+            for (IGVaultTemplate *b in self.mBios) {
+                if (b.claimedAccountId == account.accountId && b.templateId != bio.templateId) {
+                    b.claimedAccountId = 0;
+                    b.claimedByLogin = @"";
+                }
+            }
+            bio.claimedAccountId = account.accountId;
+            bio.claimedByLogin = clean;
+        }
+        [self save];
+        [self notifyUpdated];
+        if (completion) completion(YES, [NSString stringWithFormat:@"Логин в боте обновлен -> @%@", clean]);
+    }];
+}
+
+- (void)claimTemplate:(IGVaultTemplate *)tpl
+           forAccount:(nullable IGVaultAccount *)account
+              unclaim:(BOOL)unclaim
+           completion:(nullable void (^)(BOOL ok, NSString * _Nullable message))completion {
+    if (!tpl) return;
+    NSString *path = [NSString stringWithFormat:@"/api/v1/templates/%ld/claim", (long)tpl.templateId];
+    NSMutableDictionary *body = [@{@"unclaim": @(unclaim)} mutableCopy];
+    if (!unclaim && account) {
+        body[@"account_id"] = @(account.accountId);
+    }
+
+    __weak typeof(self) weakSelf = self;
+    [self performRequestMethod:@"POST" path:path jsonBody:body completion:^(NSDictionary *json, NSString *err) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        if (err || ![json[@"ok"] boolValue]) {
+            if (completion) completion(NO, err ?: @"Ошибка бронирования профиля");
+            return;
+        }
+        if (unclaim) {
+            tpl.claimedAccountId = 0;
+            tpl.claimedByLogin = @"";
+        } else if (account) {
+            for (IGVaultTemplate *b in self.mBios) {
+                if (b.claimedAccountId == account.accountId && b.templateId != tpl.templateId) {
+                    b.claimedAccountId = 0;
+                    b.claimedByLogin = @"";
+                }
+            }
+            tpl.claimedAccountId = account.accountId;
+            tpl.claimedByLogin = account.login;
+            tpl.useCount += 1;
+        }
+        [self save];
+        [self notifyUpdated];
+        if (completion) completion(YES, unclaim ? @"Профиль освобожден" : [NSString stringWithFormat:@"Профиль занят за @%@", account.login]);
+    }];
+}
+
 - (void)createTemplateKind:(NSString *)kind
                       pack:(NSString *)pack
                      title:(NSString *)title
+                  username:(nullable NSString *)username
+                      hook:(nullable NSString *)hook
                       body:(NSString *)body
                    linkUrl:(NSString *)linkUrl
+                 linkTitle:(nullable NSString *)linkTitle
                 completion:(nullable void (^)(BOOL ok, NSString * _Nullable message))completion {
     NSDictionary *payload = @{
         @"kind": kind ?: @"caption",
         @"pack": pack.length > 0 ? pack : @"Общие",
         @"title": title ?: @"",
+        @"username": username ?: @"",
+        @"hook": hook ?: @"",
         @"body": body ?: @"",
         @"link_url": linkUrl ?: @"",
+        @"link_title": linkTitle ?: @"",
     };
     __weak typeof(self) weakSelf = self;
     [self performRequestMethod:@"POST" path:@"/api/v1/templates" jsonBody:payload completion:^(NSDictionary *json, NSString *err) {
