@@ -1,4 +1,4 @@
-name: Build IGFarm & IGIsolator Dylibs (iOS arm64)
+name: Build IGVaultSafe, IGFarm & IGIsolator Dylibs (iOS arm64)
 
 on:
   push:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-ios-dylibs:
-    name: Build IGFarm.dylib & IGIsolator.dylib (arm64)
+    name: Build IGVaultSafe.dylib, IGFarm.dylib & IGIsolator.dylib (arm64)
     runs-on: ubuntu-latest
 
     steps:
@@ -38,7 +38,7 @@ jobs:
       - name: Generate checksums
         run: |
           cd build
-          sha256sum IGFarm.dylib IGIsolator.dylib > SHA256SUMS.txt
+          sha256sum IGVaultSafe.dylib IGFarm.dylib IGIsolator.dylib > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload Artifacts
@@ -46,6 +46,7 @@ jobs:
         with:
           name: IGFarm-iOS-Dylibs
           path: |
+            build/IGVaultSafe.dylib
             build/IGFarm.dylib
             build/IGIsolator.dylib
             build/SHA256SUMS.txt
@@ -56,6 +57,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            build/IGVaultSafe.dylib
             build/IGFarm.dylib
             build/IGIsolator.dylib
             build/SHA256SUMS.txt

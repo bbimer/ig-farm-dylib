@@ -5,7 +5,9 @@
 
 #import "IGVaultStore.h"
 #import "IGIsolator.h"
+#ifndef IGFARM_SAFE_MODE
 #import "ACModels.h"
+#endif
 #import <math.h>
 #import <stdlib.h>
 
@@ -718,6 +720,7 @@ static NSInteger igv_int(NSDictionary *dict, NSString *key, NSInteger fallback) 
             }
         }
 
+#ifndef IGFARM_SAFE_MODE
         // Auto-apply cloud AutoClicker presets when updated on VPS
         NSDictionary *clk = [json[@"clicker"] isKindOfClass:[NSDictionary class]] ? json[@"clicker"] : nil;
         if (clk) {
@@ -734,6 +737,7 @@ static NSInteger igv_int(NSDictionary *dict, NSString *key, NSInteger fallback) 
                 }
             }
         }
+#endif
 
         self.lastSyncTimestamp = [[NSDate date] timeIntervalSince1970];
         self.lastSyncError = nil;
@@ -1069,6 +1073,10 @@ static NSInteger igv_int(NSDictionary *dict, NSString *key, NSInteger fallback) 
 }
 
 - (void)pushLocalClickerPresetsToCloudWithCompletion:(nullable void (^)(BOOL ok, NSString * _Nullable message))completion {
+#ifdef IGFARM_SAFE_MODE
+    if (completion) completion(NO, @"Безопасная сборка: автокликер вырезан");
+    return;
+#else
     if (!self.isConfigured) {
         if (completion) completion(NO, @"Сначала подключи VPS во вкладке Связь");
         return;
@@ -1100,6 +1108,7 @@ static NSInteger igv_int(NSDictionary *dict, NSString *key, NSInteger fallback) 
             completion(YES, [NSString stringWithFormat:@"Отправлено %lu схем на все клоны", (unsigned long)arr.count]);
         }
     }];
+#endif
 }
 
 - (void)importMasterConfigJSON:(NSString *)jsonString
@@ -1127,6 +1136,8 @@ static NSInteger igv_int(NSDictionary *dict, NSString *key, NSInteger fallback) 
         [self configureWithURL:rawURL accessKey:rawKey groupId:gid groupName:gname];
     }
 
+    NSInteger appliedLocal = 0;
+#ifndef IGFARM_SAFE_MODE
     // Apply clicker presets locally right away if present
     NSArray *localPresets = nil;
     if ([payload[@"clicker_presets"] isKindOfClass:[NSArray class]]) {
@@ -1136,7 +1147,6 @@ static NSInteger igv_int(NSDictionary *dict, NSString *key, NSInteger fallback) 
     } else if ([payload[@"actions"] isKindOfClass:[NSArray class]]) {
         localPresets = @[payload];
     }
-    NSInteger appliedLocal = 0;
     if (localPresets.count > 0) {
         NSString *actName = igv_str(payload, @"active_preset", @"");
         appliedLocal = [[ACPresetStore sharedStore] applyCloudPresetsArray:localPresets activePresetName:actName];
@@ -1144,6 +1154,7 @@ static NSInteger igv_int(NSDictionary *dict, NSString *key, NSInteger fallback) 
             self.onClickerPresetsSynced();
         }
     }
+#endif
 
     if (!self.isConfigured) {
         if (appliedLocal > 0) {
@@ -1171,8 +1182,14 @@ static NSInteger igv_int(NSDictionary *dict, NSString *key, NSInteger fallback) 
         [self syncWithCompletion:^(BOOL ok, NSString *msg) {
             (void)ok; (void)msg;
             if (completion) {
+#ifdef IGFARM_SAFE_MODE
+                (void)clkCnt;
+                completion(YES, [NSString stringWithFormat:@"JSON ОК: +%ld акк, +%ld опис, +%ld bio",
+                                 (long)accAdd, (long)capAdd, (long)bioAdd]);
+#else
                 completion(YES, [NSString stringWithFormat:@"JSON ОК: +%ld акк, +%ld опис, +%ld bio, %ld схем",
                                  (long)accAdd, (long)capAdd, (long)bioAdd, (long)clkCnt]);
+#endif
             }
         }];
     }];

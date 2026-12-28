@@ -87,6 +87,7 @@
 
 @end
 
+#ifndef IGFARM_SAFE_MODE
 #pragma mark - ACMarkerView
 
 @interface ACMarkerView ()
@@ -313,6 +314,7 @@
 }
 
 @end
+#endif // !IGFARM_SAFE_MODE
 
 #pragma mark - ACFloatingControlBar
 
@@ -323,14 +325,17 @@
 @property (nonatomic, strong) UIVisualEffectView *blurView;
 @property (nonatomic, strong) UIView *tintOverlay;
 @property (nonatomic, strong) UIStackView *stackView;
+#ifndef IGFARM_SAFE_MODE
 @property (nonatomic, strong) UIButton *runBtn;
 @property (nonatomic, strong) UIButton *recordBtn;
 @property (nonatomic, strong) UILabel *cycleBadge;
 @property (nonatomic, strong) UIButton *addTapBtn;
 @property (nonatomic, strong) UIButton *addSwipeBtn;
-@property (nonatomic, strong) UIButton *vaultBtn;
 @property (nonatomic, strong) UIButton *settingsBtn;
 @property (nonatomic, strong) UIButton *visibilityBtn;
+#endif
+@property (nonatomic, strong) UIButton *vaultBtn;
+@property (nonatomic, strong) UIButton *quickStripBtn;
 @property (nonatomic, strong) UIButton *collapseBtn;
 @property (nonatomic, strong) UIButton *orbBtn;
 @property (nonatomic, strong) UIView *stealthBarIndicator;
@@ -339,8 +344,13 @@
 
 @implementation ACFloatingControlBar
 
+#ifdef IGFARM_SAFE_MODE
+static const CGFloat kBarWidth = 44.0;
+static const CGFloat kBarExpandedHeight = 148.0;
+#else
 static const CGFloat kBarWidth = 46.0;
 static const CGFloat kBarExpandedHeight = 340.0;
+#endif
 static const CGFloat kOrbSize = 36.0;
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -375,6 +385,15 @@ static const CGFloat kOrbSize = 36.0;
         grip.layer.cornerRadius = 1.5;
         grip.translatesAutoresizingMaskIntoConstraints = NO;
 
+        _vaultBtn = [self makeIconButton:@"◈" tint:[UIColor colorWithRed:0.22 green:0.90 blue:0.54 alpha:1.0] action:@selector(tapVault)];
+        _collapseBtn = [self makeIconButton:@"‹" tint:[[UIColor whiteColor] colorWithAlphaComponent:0.65] action:@selector(tapCollapse)];
+
+#ifdef IGFARM_SAFE_MODE
+        _quickStripBtn = [self makeIconButton:@"⚡" tint:[UIColor colorWithRed:1.0 green:0.78 blue:0.25 alpha:1.0] action:@selector(tapQuickStrip)];
+        _stackView = [[UIStackView alloc] initWithArrangedSubviews:@[
+            grip, _vaultBtn, _quickStripBtn, _collapseBtn
+        ]];
+#else
         _runBtn = [self makeIconButton:@"▶" tint:[UIColor colorWithRed:0.19 green:0.86 blue:0.42 alpha:1.0] action:@selector(tapRun)];
         _recordBtn = [self makeIconButton:@"●" tint:[UIColor colorWithRed:1.0 green:0.30 blue:0.26 alpha:1.0] action:@selector(tapRecord)];
         _cycleBadge = [[UILabel alloc] init];
@@ -385,14 +404,13 @@ static const CGFloat kOrbSize = 36.0;
 
         _addTapBtn = [self makeIconButton:@"⊕" tint:[UIColor colorWithRed:0.15 green:0.78 blue:1.0 alpha:1.0] action:@selector(tapAddTap)];
         _addSwipeBtn = [self makeIconButton:@"↗" tint:[UIColor colorWithRed:1.0 green:0.64 blue:0.08 alpha:1.0] action:@selector(tapAddSwipe)];
-        _vaultBtn = [self makeIconButton:@"◈" tint:[UIColor colorWithRed:0.22 green:0.90 blue:0.54 alpha:1.0] action:@selector(tapVault)];
         _settingsBtn = [self makeIconButton:@"⚙" tint:[[UIColor whiteColor] colorWithAlphaComponent:0.92] action:@selector(tapSettings)];
         _visibilityBtn = [self makeIconButton:@"◉" tint:[UIColor colorWithWhite:0.88 alpha:1.0] action:@selector(tapVisibility)];
-        _collapseBtn = [self makeIconButton:@"‹" tint:[[UIColor whiteColor] colorWithAlphaComponent:0.65] action:@selector(tapCollapse)];
 
         _stackView = [[UIStackView alloc] initWithArrangedSubviews:@[
             grip, _runBtn, _recordBtn, _cycleBadge, _addTapBtn, _addSwipeBtn, _vaultBtn, _settingsBtn, _visibilityBtn, _collapseBtn
         ]];
+#endif
         _stackView.axis = UILayoutConstraintAxisVertical;
         _stackView.alignment = UIStackViewAlignmentCenter;
         _stackView.distribution = UIStackViewDistributionEqualSpacing;
@@ -466,6 +484,7 @@ static const CGFloat kOrbSize = 36.0;
     return btn;
 }
 
+#ifndef IGFARM_SAFE_MODE
 - (void)setMarkersHidden:(BOOL)markersHidden {
     _markersHidden = markersHidden;
     [self.visibilityBtn setTitle:markersHidden ? @"◎" : @"◉" forState:UIControlStateNormal];
@@ -515,6 +534,7 @@ static const CGFloat kOrbSize = 36.0;
         }
     }
 }
+#endif
 
 - (void)scheduleStealthTuckIfNeeded {
     [self.stealthTimer invalidate];
@@ -543,7 +563,11 @@ static const CGFloat kOrbSize = 36.0;
 
     dispatch_block_t apply = ^{
         self.center = CGPointMake(targetX, self.center.y);
+#ifdef IGFARM_SAFE_MODE
+        self.alpha = 0.30;
+#else
         self.alpha = self.isRunning ? 0.58 : 0.30;
+#endif
         self.orbBtn.titleLabel.alpha = 0.0;
         self.stealthBarIndicator.hidden = NO;
         [self setNeedsLayout];
@@ -682,13 +706,16 @@ static const CGFloat kOrbSize = 36.0;
     }
 }
 
+#ifndef IGFARM_SAFE_MODE
 - (void)tapRun { if (self.onToggleRun) self.onToggleRun(); }
 - (void)tapRecord { if (self.onToggleRecord) self.onToggleRecord(); }
 - (void)tapAddTap { if (self.onAddTap) self.onAddTap(); }
 - (void)tapAddSwipe { if (self.onAddSwipe) self.onAddSwipe(); }
-- (void)tapVault { if (self.onToggleVault) self.onToggleVault(); }
 - (void)tapSettings { if (self.onToggleSettings) self.onToggleSettings(); }
 - (void)tapVisibility { if (self.onToggleMarkersVisibility) self.onToggleMarkersVisibility(); }
+#endif
+- (void)tapVault { if (self.onToggleVault) self.onToggleVault(); }
+- (void)tapQuickStrip { if (self.onToggleQuickStrip) self.onToggleQuickStrip(); }
 - (void)tapCollapse { [self setCollapsed:YES animated:YES]; }
 - (void)tapExpandOrb { [self setCollapsed:NO animated:YES]; }
 - (void)handleOrbLongPress:(UILongPressGestureRecognizer *)gr {
@@ -703,6 +730,7 @@ static const CGFloat kOrbSize = 36.0;
 
 @implementation ACOverlayEffects
 
+#ifndef IGFARM_SAFE_MODE
 + (void)showRippleAtPoint:(CGPoint)point isSwipe:(BOOL)isSwipe inView:(UIView *)container {
     if (!container) return;
 
@@ -725,6 +753,7 @@ static const CGFloat kOrbSize = 36.0;
         [ring removeFromSuperview];
     }];
 }
+#endif
 
 + (void)showToast:(NSString *)message inView:(UIView *)container {
     if (!container || message.length == 0) return;

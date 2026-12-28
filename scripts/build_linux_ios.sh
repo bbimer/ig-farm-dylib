@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cross-compiles TWO zero-dependency arm64 iOS dylibs directly on Linux (Ubuntu)
+# Cross-compiles THREE zero-dependency arm64 iOS dylibs directly on Linux (Ubuntu)
 # using clang + ld64.lld + Theos iOS SDK + Procursus ldid:
-#   1. IGFarm.dylib      (Keychain/AppGroup/UserDefaults/IDFV isolator + RU Reels Warmup AutoClicker)
-#   2. IGIsolator.dylib  (Standalone headless isolator, zero UI)
+#   1. IGVaultSafe.dylib (RECOMMENDED: Keychain/AppGroup/IDFV isolator + Vault Manager + Live Search;
+#                         100% clipboard-only, ZERO AutoClicker/ZSFakeTouch/IOHIDEvent/sendEvent swizzle)
+#   2. IGFarm.dylib      (Full legacy bundle: Isolator + AutoClicker + IGVault Manager)
+#   3. IGIsolator.dylib  (Standalone headless isolator, zero UI)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -29,7 +31,7 @@ if [ ! -x "${LDID_BIN}" ]; then
 fi
 
 rm -rf "${OUT_DIR}"
-mkdir -p "${OUT_DIR}/obj"
+mkdir -p "${OUT_DIR}/obj" "${OUT_DIR}/obj_safe"
 
 C_FLAGS=(
     -target "${TARGET_TRIPLE}"
@@ -74,7 +76,54 @@ echo "[2/4] Linking & signing standalone IGIsolator.dylib..."
 
 "${LDID_BIN}" -S "${OUT_DIR}/IGIsolator.dylib"
 
-echo "[3/4] Compiling AutoClicker modules & IGFarm.dylib..."
+echo "[3/5] Compiling SAFE IGVaultSafe.dylib (no clicker, no ZSFakeTouch, clipboard-only)..."
+SAFE_OBJC_FLAGS=(
+    "${OBJC_FLAGS[@]}"
+    -DIGFARM_SAFE_MODE=1
+)
+
+SAFE_SOURCES=(
+    "src/ACCompat.m"
+    "src/ACOverlayViews.m"
+    "src/IGVaultTOTP.m"
+    "src/IGVaultStore.m"
+    "src/IGVaultPanelView.m"
+    "src/ACAutoClickerController.m"
+)
+
+SAFE_OBJS=(
+    "${OUT_DIR}/obj/IGRebind.o"
+    "${OUT_DIR}/obj/IGIsolator.o"
+)
+
+"${CLANG_BIN}" "${SAFE_OBJC_FLAGS[@]}" -x objective-c -c Tweak.x -o "${OUT_DIR}/obj_safe/Tweak.o"
+SAFE_OBJS+=("${OUT_DIR}/obj_safe/Tweak.o")
+
+for src in "${SAFE_SOURCES[@]}"; do
+    base="$(basename "${src}" .m)"
+    obj="${OUT_DIR}/obj_safe/${base}.o"
+    "${CLANG_BIN}" "${SAFE_OBJC_FLAGS[@]}" -c "${src}" -o "${obj}"
+    SAFE_OBJS+=("${obj}")
+done
+
+"${CLANG_BIN}" \
+    -target "${TARGET_TRIPLE}" \
+    -isysroot "${SDK_PATH}" \
+    -fuse-ld=lld \
+    -dynamiclib \
+    -ObjC \
+    -Wl,-install_name,"@rpath/IGVaultSafe.dylib" \
+    -framework Foundation \
+    -framework Security \
+    -framework UIKit \
+    -framework CoreGraphics \
+    -framework QuartzCore \
+    "${SAFE_OBJS[@]}" \
+    -o "${OUT_DIR}/IGVaultSafe.dylib"
+
+"${LDID_BIN}" -S "${OUT_DIR}/IGVaultSafe.dylib"
+
+echo "[4/5] Compiling full IGFarm.dylib (with legacy AutoClicker)..."
 CLICKER_SOURCES=(
     "src/ACCompat.m"
     "src/ACIOHIDEvent.m"
@@ -123,7 +172,16 @@ done
 
 "${LDID_BIN}" -S "${OUT_DIR}/IGFarm.dylib"
 
-echo "[4/4] Verification:"
-file "${OUT_DIR}/IGFarm.dylib" "${OUT_DIR}/IGIsolator.dylib"
-ls -lh "${OUT_DIR}/IGFarm.dylib" "${OUT_DIR}/IGIsolator.dylib"
+echo "[5/5] Verification & Safe-Mode symbol audit:"
+file "${OUT_DIR}/IGVaultSafe.dylib" "${OUT_DIR}/IGFarm.dylib" "${OUT_DIR}/IGIsolator.dylib"
+ls -lh "${OUT_DIR}/IGVaultSafe.dylib" "${OUT_DIR}/IGFarm.dylib" "${OUT_DIR}/IGIsolator.dylib"
+
+# Hard guard: verify IGVaultSafe.dylib contains ZERO synthetic touch / clicker / text-injection symbols
+FORBIDDEN_REGEX='IOHIDEvent|ZSFakeTouch|ACTouchEngine|ACTouchRecorder|ac_swizzled_sendEvent|_touchesEvent|IGTextInjector'
+if strings "${OUT_DIR}/IGVaultSafe.dylib" | grep -Eq "${FORBIDDEN_REGEX}"; then
+    echo "ERROR: Forbidden clicker/injector symbols leaked into IGVaultSafe.dylib!" >&2
+    strings "${OUT_DIR}/IGVaultSafe.dylib" | grep -E "${FORBIDDEN_REGEX}" | head -n 20 >&2
+    exit 1
+fi
+echo "Safe-Mode binary audit PASSED (0 clicker/touch/text-injector symbols in IGVaultSafe.dylib)."
 echo "SUCCESS!"

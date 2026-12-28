@@ -4,26 +4,29 @@
 //
 
 #import "ACAutoClickerController.h"
+#ifndef IGFARM_SAFE_MODE
 #import "ACModels.h"
 #import "ACTouchEngine.h"
 #import "ACTouchRecorder.h"
-#import "ACOverlayViews.h"
 #import "ACSettingsPanelView.h"
+#endif
+#import "ACOverlayViews.h"
 #import "IGVaultStore.h"
 #import "IGVaultPanelView.h"
 
 @interface ACAutoClickerController ()
 
 @property (nonatomic, strong, nullable) ACOverlayWindow *overlayWindow;
+#ifndef IGFARM_SAFE_MODE
 @property (nonatomic, strong, nullable) ACSwipePathOverlayView *swipeOverlayView;
 @property (nonatomic, strong, nullable) UIView *markersContainerView;
-@property (nonatomic, strong, nullable) ACFloatingControlBar *controlBar;
 @property (nonatomic, strong, nullable) ACSettingsPanelView *settingsPanel;
-@property (nonatomic, strong, nullable) IGVaultPanelView *vaultPanel;
-@property (nonatomic, strong, nullable) IGVaultQuickStripView *vaultQuickStrip;
-
 @property (nonatomic, strong) NSMutableArray<ACMarkerView *> *markerViews;
 @property (nonatomic, assign) BOOL markersHidden;
+#endif
+@property (nonatomic, strong, nullable) ACFloatingControlBar *controlBar;
+@property (nonatomic, strong, nullable) IGVaultPanelView *vaultPanel;
+@property (nonatomic, strong, nullable) IGVaultQuickStripView *vaultQuickStrip;
 @property (nonatomic, assign) NSInteger installRetryCount;
 
 @end
@@ -42,8 +45,10 @@
 - (instancetype)init {
     self = [super init];
     if (self) {
+#ifndef IGFARM_SAFE_MODE
         _markerViews = [NSMutableArray array];
         _markersHidden = YES; // Keep host UI clean by default; toggle with eye icon
+#endif
         _installRetryCount = 0;
     }
     return self;
@@ -109,6 +114,7 @@
     CGSize size = rootView.bounds.size;
     if (size.width <= 1.0) size = [UIScreen mainScreen].bounds.size;
 
+#ifndef IGFARM_SAFE_MODE
     // 1. Swipe path vector layer (non-interactive)
     self.swipeOverlayView = [[ACSwipePathOverlayView alloc] initWithFrame:rootView.bounds];
     self.swipeOverlayView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -123,6 +129,7 @@
     self.settingsPanel.hidden = YES;
     self.settingsPanel.presenterViewController = self.overlayWindow.overlayRootVC;
     [rootView addSubview:self.settingsPanel];
+#endif
 
     // 3b. Account, 2FA & Content Vault Manager panel + compact Quick-Strip (hidden initially)
     self.vaultPanel = [[IGVaultPanelView alloc] initWithFrame:CGRectZero];
@@ -136,19 +143,27 @@
     [rootView addSubview:self.vaultQuickStrip];
 
     // 4. Collapsible floating control bar
+#ifdef IGFARM_SAFE_MODE
+    CGFloat barX = MAX(8.0, size.width - 52.0);
+    CGFloat barY = MAX(80.0, (size.height - 148.0) * 0.5);
+    self.controlBar = [[ACFloatingControlBar alloc] initWithFrame:CGRectMake(barX, barY, 44.0, 148.0)];
+#else
     CGFloat barX = MAX(8.0, size.width - 54.0);
     CGFloat barY = MAX(80.0, (size.height - 340.0) * 0.5);
     self.controlBar = [[ACFloatingControlBar alloc] initWithFrame:CGRectMake(barX, barY, 46.0, 340.0)];
     self.controlBar.markersHidden = self.markersHidden;
+#endif
     [rootView addSubview:self.controlBar];
 
     // 5. Wire callbacks
     [self bindCallbacks];
 
+#ifndef IGFARM_SAFE_MODE
     // 6. Wire Touch Engine & Recorder
     ACTouchEngine *engine = [ACTouchEngine sharedEngine];
     engine.excludedOverlayWindow = self.overlayWindow;
     [ACTouchRecorder sharedRecorder].ignoredOverlayWindow = self.overlayWindow;
+#endif
 
     // 7. Observe orientation / size changes & backgrounding
     __weak typeof(self) weakSelf = self;
@@ -169,9 +184,11 @@
                                                  name:UIApplicationDidBecomeActiveNotification
                                                object:nil];
 
+#ifndef IGFARM_SAFE_MODE
     // Initial render
     [self rebuildMarkers];
     [self.settingsPanel reloadAllData];
+#endif
 
     // Silent background sync with acc-vault-bot VPS if configured
     if ([IGVaultStore sharedStore].isConfigured) {
@@ -184,6 +201,14 @@
 - (void)bindCallbacks {
     __weak typeof(self) weakSelf = self;
 
+    self.controlBar.onToggleVault = ^{
+        [weakSelf toggleVaultPanel];
+    };
+    self.controlBar.onToggleQuickStrip = ^{
+        [weakSelf toggleQuickStrip];
+    };
+
+#ifndef IGFARM_SAFE_MODE
     self.controlBar.onToggleRun = ^{
         [weakSelf toggleAutoClick];
     };
@@ -196,15 +221,13 @@
     self.controlBar.onAddSwipe = ^{
         [weakSelf addSwipeActionOnScreen];
     };
-    self.controlBar.onToggleVault = ^{
-        [weakSelf toggleVaultPanel];
-    };
     self.controlBar.onToggleSettings = ^{
         [weakSelf toggleSettingsPanel];
     };
     self.controlBar.onToggleMarkersVisibility = ^{
         [weakSelf toggleMarkersVisibility];
     };
+#endif
 
     self.vaultPanel.onShowToast = ^(NSString *msg) {
         [weakSelf showToast:msg];
@@ -216,7 +239,7 @@
         [weakSelf.vaultPanel setPanelVisible:NO];
         UIView *root = weakSelf.overlayWindow.overlayRootVC.view;
         [weakSelf.vaultQuickStrip setActiveVisible:YES inContainerBounds:root.bounds];
-        [weakSelf showToast:@"Шторка входа активна (перетащи куда удобно)"];
+        [weakSelf showToast:@"Шторка копирования активна (перетащи куда удобно)"];
     };
 
     self.vaultQuickStrip.onShowToast = ^(NSString *msg) {
@@ -241,6 +264,8 @@
             [weakSelf.vaultQuickStrip refreshContent];
         }
     };
+
+#ifndef IGFARM_SAFE_MODE
     [IGVaultStore sharedStore].onClickerPresetsSynced = ^{
         [weakSelf rebuildMarkers];
         if (!weakSelf.settingsPanel.hidden) {
@@ -284,6 +309,7 @@
         CGPoint pt = [latestItem startPointInSize:[weakSelf currentCanvasSize]];
         [ACOverlayEffects showRippleAtPoint:pt isSwipe:(latestItem.type == ACActionTypeSwipe) inView:root];
     };
+#endif
 }
 
 #pragma mark - Actions & Marker Management
@@ -295,6 +321,8 @@
     }
     return s;
 }
+
+#ifndef IGFARM_SAFE_MODE
 
 - (void)addTapActionOnScreen {
     ACPreset *preset = [ACPresetStore sharedStore].activePreset;
@@ -534,16 +562,6 @@
     }
 }
 
-- (void)toggleVaultPanel {
-    BOOL show = self.vaultPanel.hidden;
-    if (show) {
-        self.settingsPanel.hidden = YES;
-        [self.vaultQuickStrip setActiveVisible:NO inContainerBounds:CGRectZero];
-        [self.vaultPanel layoutForContainerSize:[self currentCanvasSize]];
-    }
-    [self.vaultPanel setPanelVisible:show];
-}
-
 - (void)toggleMarkersVisibility {
     self.markersHidden = !self.markersHidden;
     self.controlBar.markersHidden = self.markersHidden;
@@ -554,6 +572,33 @@
                                            inSize:[self currentCanvasSize]
                                     markersHidden:self.markersHidden];
     [self showToast:self.markersHidden ? @"Маркеры скрыты" : @"Маркеры показаны"];
+}
+#endif // !IGFARM_SAFE_MODE
+
+- (void)toggleQuickStrip {
+    BOOL show = self.vaultQuickStrip.hidden;
+    if (show) {
+        [self.vaultPanel setPanelVisible:NO];
+#ifndef IGFARM_SAFE_MODE
+        self.settingsPanel.hidden = YES;
+#endif
+        UIView *root = self.overlayWindow.overlayRootVC.view;
+        [self.vaultQuickStrip setActiveVisible:YES inContainerBounds:root.bounds];
+    } else {
+        [self.vaultQuickStrip setActiveVisible:NO inContainerBounds:CGRectZero];
+    }
+}
+
+- (void)toggleVaultPanel {
+    BOOL show = self.vaultPanel.hidden;
+    if (show) {
+#ifndef IGFARM_SAFE_MODE
+        self.settingsPanel.hidden = YES;
+#endif
+        [self.vaultQuickStrip setActiveVisible:NO inContainerBounds:CGRectZero];
+        [self.vaultPanel layoutForContainerSize:[self currentCanvasSize]];
+    }
+    [self.vaultPanel setPanelVisible:show];
 }
 
 - (void)showToast:(NSString *)message {
@@ -578,6 +623,7 @@
 - (void)handleLayoutSizeChanged:(CGSize)newSize {
     if (newSize.width <= 1.0 || newSize.height <= 1.0) return;
 
+#ifndef IGFARM_SAFE_MODE
     // Remap all normalized coordinates cleanly onto the new Portrait/Landscape/Split-View canvas
     ACPreset *preset = [ACPresetStore sharedStore].activePreset;
     for (ACMarkerView *m in self.markerViews) {
@@ -598,6 +644,7 @@
     if (!self.settingsPanel.hidden) {
         [self.settingsPanel reloadAllData];
     }
+#endif
     [self.vaultPanel layoutForContainerSize:newSize];
     if (!self.vaultPanel.hidden) {
         [self.vaultPanel reloadAllData];
@@ -609,6 +656,7 @@
 }
 
 - (void)handleAppDidEnterBackground {
+#ifndef IGFARM_SAFE_MODE
     if ([ACTouchRecorder sharedRecorder].isRecording) {
         [[ACTouchRecorder sharedRecorder] cancelRecording];
         [self.controlBar updateRecordingState:NO recordedSteps:0];
@@ -619,6 +667,7 @@
     if ([ACTouchEngine sharedEngine].isRunning) {
         [[ACTouchEngine sharedEngine] stopWithReason:@"Свернуто в фон - автостоп"];
     }
+#endif
 }
 
 - (void)handleAppDidBecomeActive {

@@ -6,14 +6,42 @@
 #import "IGVaultPanelView.h"
 #import "IGVaultStore.h"
 #import "IGVaultTOTP.h"
+#ifndef IGFARM_SAFE_MODE
 #import "IGTextInjector.h"
+#endif
 #import "IGIsolator.h"
 
-#pragma mark - Shared Injection Helper
+#pragma mark - Safe Copy / Injection Helper
+
+#ifndef IGFARM_SAFE_MODE
+static NSString *const kIGVaultCopyOnlyDefaultsKey = @"igvault_copy_only_mode_v1";
+
+static BOOL igv_isCopyOnlyMode(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud objectForKey:kIGVaultCopyOnlyDefaultsKey] == nil) {
+        return YES; // Safe clipboard-only default even in full build
+    }
+    return [ud boolForKey:kIGVaultCopyOnlyDefaultsKey];
+}
+
+static void igv_setCopyOnlyMode(BOOL copyOnly) {
+    [[NSUserDefaults standardUserDefaults] setBool:copyOnly forKey:kIGVaultCopyOnlyDefaultsKey];
+}
+#endif
 
 static NSString *igv_injectValue(NSString *value, NSString *label, BOOL replaceSingleLine, UIWindow *excludedWindow) {
     if (value.length == 0) {
         return [NSString stringWithFormat:@"%@ пусто", label];
+    }
+#ifdef IGFARM_SAFE_MODE
+    (void)replaceSingleLine;
+    (void)excludedWindow;
+    [UIPasteboard generalPasteboard].string = value;
+    return [NSString stringWithFormat:@"Скопировано: %@", label];
+#else
+    if (igv_isCopyOnlyMode()) {
+        [UIPasteboard generalPasteboard].string = value;
+        return [NSString stringWithFormat:@"Скопировано: %@", label];
     }
     BOOL injected = NO;
     [IGTextInjector injectOrCopyText:value
@@ -23,7 +51,47 @@ static NSString *igv_injectValue(NSString *value, NSString *label, BOOL replaceS
     return injected
         ? [NSString stringWithFormat:@"Вставлено: %@", label]
         : [NSString stringWithFormat:@"Скопировано: %@", label];
+#endif
 }
+
+static BOOL igv_matchesQuery(NSString *query, NSArray<NSString *> *fields) {
+    NSString *trimmed = [query stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return YES;
+
+    NSMutableString *haystack = [NSMutableString string];
+    for (NSString *f in fields) {
+        if (f.length > 0) {
+            [haystack appendString:f];
+            [haystack appendString:@" "];
+        }
+    }
+    if (haystack.length == 0) return NO;
+
+    NSArray<NSString *> *tokens = [trimmed componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    for (NSString *tok in tokens) {
+        if (tok.length == 0) continue;
+        if (![haystack localizedCaseInsensitiveContainsString:tok]) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+#pragma mark - Overlay-Safe Search TextField
+
+@interface IGVaultSearchField : UITextField
+@end
+
+@implementation IGVaultSearchField
+
+- (BOOL)becomeFirstResponder {
+    if (self.window && !self.window.isKeyWindow) {
+        [self.window makeKeyWindow];
+    }
+    return [super becomeFirstResponder];
+}
+
+@end
 
 #pragma mark - IGVaultQuickStripView
 
@@ -249,7 +317,7 @@ static const CGFloat kStripHeight = 44.0;
 
 #pragma mark - IGVaultPanelView
 
-@interface IGVaultPanelView ()
+@interface IGVaultPanelView () <UITextFieldDelegate>
 
 @property (nonatomic, strong) UIVisualEffectView *blurView;
 @property (nonatomic, strong) UILabel *headerTitleLabel;
@@ -258,11 +326,19 @@ static const CGFloat kStripHeight = 44.0;
 @property (nonatomic, strong) UIButton *stripBtn;
 @property (nonatomic, strong) UIButton *closeBtn;
 @property (nonatomic, strong) UISegmentedControl *tabControl;
+@property (nonatomic, strong) UIView *searchContainer;
+@property (nonatomic, strong) IGVaultSearchField *searchField;
+@property (nonatomic, strong) UILabel *searchCountLabel;
+@property (nonatomic, strong) UIButton *searchClearBtn;
+@property (nonatomic, strong) NSLayoutConstraint *searchHeightConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *searchTopConstraint;
 @property (nonatomic, strong) UIScrollView *contentScrollView;
 @property (nonatomic, strong) UIStackView *contentStack;
 
 @property (nonatomic, assign) NSInteger selectedTab;
 @property (nonatomic, assign) NSInteger contentSubTab; // 0 = captions, 1 = bios
+@property (nonatomic, assign) NSInteger bioFilterMode; // 0 = all, 1 = free, 2 = claimed
+@property (nonatomic, copy) NSString *searchQuery;
 @property (nonatomic, assign) NSInteger stagedCaptionId;
 @property (nonatomic, strong, nullable) NSTimer *totpTimer;
 
@@ -280,6 +356,8 @@ static const CGFloat kStripHeight = 44.0;
     if (self) {
         _selectedTab = 0;
         _contentSubTab = 0;
+        _bioFilterMode = 0;
+        _searchQuery = @"";
 
         self.layer.cornerRadius = 18.0;
         self.layer.shadowColor = [UIColor blackColor].CGColor;
@@ -331,10 +409,51 @@ static const CGFloat kStripHeight = 44.0;
         [_tabControl addTarget:self action:@selector(tabChanged:) forControlEvents:UIControlEventValueChanged];
         [content addSubview:_tabControl];
 
+        _searchContainer = [[UIView alloc] init];
+        _searchContainer.translatesAutoresizingMaskIntoConstraints = NO;
+        _searchContainer.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.10];
+        _searchContainer.layer.cornerRadius = 10.0;
+        _searchContainer.layer.borderWidth = 0.6;
+        _searchContainer.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.16].CGColor;
+        _searchContainer.clipsToBounds = YES;
+        _searchContainer.hidden = YES;
+        [content addSubview:_searchContainer];
+
+        _searchField = [[IGVaultSearchField alloc] init];
+        _searchField.translatesAutoresizingMaskIntoConstraints = NO;
+        _searchField.font = [UIFont systemFontOfSize:13.0];
+        _searchField.textColor = [UIColor whiteColor];
+        _searchField.tintColor = [UIColor colorWithRed:0.30 green:0.90 blue:0.54 alpha:1.0];
+        _searchField.autocorrectionType = UITextAutocorrectionTypeNo;
+        _searchField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        _searchField.returnKeyType = UIReturnKeySearch;
+        _searchField.delegate = self;
+        [_searchField addTarget:self action:@selector(searchFieldDidChange:) forControlEvents:UIControlEventEditingChanged];
+        [_searchContainer addSubview:_searchField];
+
+        _searchCountLabel = [[UILabel alloc] init];
+        _searchCountLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _searchCountLabel.font = [UIFont monospacedDigitSystemFontOfSize:11.0 weight:UIFontWeightSemibold];
+        _searchCountLabel.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.55];
+        _searchCountLabel.textAlignment = NSTextAlignmentRight;
+        [_searchCountLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        [_searchCountLabel setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        [_searchContainer addSubview:_searchCountLabel];
+
+        _searchClearBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        _searchClearBtn.translatesAutoresizingMaskIntoConstraints = NO;
+        [_searchClearBtn setTitle:@"✕" forState:UIControlStateNormal];
+        [_searchClearBtn setTitleColor:[[UIColor whiteColor] colorWithAlphaComponent:0.75] forState:UIControlStateNormal];
+        _searchClearBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.5];
+        _searchClearBtn.hidden = YES;
+        [_searchClearBtn addTarget:self action:@selector(tapClearSearch) forControlEvents:UIControlEventTouchUpInside];
+        [_searchContainer addSubview:_searchClearBtn];
+
         _contentScrollView = [[UIScrollView alloc] init];
         _contentScrollView.translatesAutoresizingMaskIntoConstraints = NO;
         _contentScrollView.alwaysBounceVertical = YES;
         _contentScrollView.showsVerticalScrollIndicator = YES;
+        _contentScrollView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
         [content addSubview:_contentScrollView];
 
         _contentStack = [[UIStackView alloc] init];
@@ -343,6 +462,9 @@ static const CGFloat kStripHeight = 44.0;
         _contentStack.alignment = UIStackViewAlignmentFill;
         _contentStack.translatesAutoresizingMaskIntoConstraints = NO;
         [_contentScrollView addSubview:_contentStack];
+
+        _searchTopConstraint = [_searchContainer.topAnchor constraintEqualToAnchor:_tabControl.bottomAnchor constant:0];
+        _searchHeightConstraint = [_searchContainer.heightAnchor constraintEqualToConstant:0];
 
         [NSLayoutConstraint activateConstraints:@[
             [_headerTitleLabel.topAnchor constraintEqualToAnchor:content.topAnchor constant:12],
@@ -373,7 +495,25 @@ static const CGFloat kStripHeight = 44.0;
             [_tabControl.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
             [_tabControl.heightAnchor constraintEqualToConstant:30],
 
-            [_contentScrollView.topAnchor constraintEqualToAnchor:_tabControl.bottomAnchor constant:10],
+            _searchTopConstraint,
+            [_searchContainer.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:12],
+            [_searchContainer.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
+            _searchHeightConstraint,
+
+            [_searchField.leadingAnchor constraintEqualToAnchor:_searchContainer.leadingAnchor constant:10],
+            [_searchField.topAnchor constraintEqualToAnchor:_searchContainer.topAnchor],
+            [_searchField.bottomAnchor constraintEqualToAnchor:_searchContainer.bottomAnchor],
+            [_searchField.trailingAnchor constraintEqualToAnchor:_searchCountLabel.leadingAnchor constant:-6],
+
+            [_searchCountLabel.centerYAnchor constraintEqualToAnchor:_searchContainer.centerYAnchor],
+            [_searchCountLabel.trailingAnchor constraintEqualToAnchor:_searchClearBtn.leadingAnchor constant:-4],
+
+            [_searchClearBtn.centerYAnchor constraintEqualToAnchor:_searchContainer.centerYAnchor],
+            [_searchClearBtn.trailingAnchor constraintEqualToAnchor:_searchContainer.trailingAnchor constant:-4],
+            [_searchClearBtn.widthAnchor constraintEqualToConstant:26],
+            [_searchClearBtn.heightAnchor constraintEqualToConstant:26],
+
+            [_contentScrollView.topAnchor constraintEqualToAnchor:_searchContainer.bottomAnchor constant:8],
             [_contentScrollView.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
             [_contentScrollView.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
             [_contentScrollView.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-10],
@@ -411,6 +551,9 @@ static const CGFloat kStripHeight = 44.0;
 }
 
 - (void)setPanelVisible:(BOOL)visible {
+    if (!visible) {
+        [self dismissSearchKeyboard];
+    }
     self.hidden = !visible;
     [self.totpTimer invalidate];
     self.totpTimer = nil;
@@ -430,17 +573,109 @@ static const CGFloat kStripHeight = 44.0;
     }
 }
 
+#pragma mark - Search Bar Lifecycle & Helpers
+
+- (void)dismissSearchKeyboard {
+    if ([self.searchField isFirstResponder]) {
+        [self.searchField resignFirstResponder];
+    }
+    if (self.window && self.window.isKeyWindow) {
+        [self restoreHostKeyWindow];
+    }
+}
+
+- (void)updateSearchBarForCurrentTab {
+    BOOL showSearch = (self.selectedTab == 1 || self.selectedTab == 2);
+    self.searchContainer.hidden = !showSearch;
+    self.searchHeightConstraint.constant = showSearch ? 36.0 : 0.0;
+    self.searchTopConstraint.constant = showSearch ? 8.0 : 0.0;
+
+    if (showSearch) {
+        NSString *ph = @"Поиск...";
+        if (self.selectedTab == 1) {
+            ph = @"Поиск акка (@ник, статус, заметка)...";
+        } else if (self.contentSubTab == 0) {
+            ph = @"Поиск описания, хука, пака, тега...";
+        } else {
+            ph = @"Поиск Bio (имя, @ник, текст, ссылка)...";
+        }
+        self.searchField.attributedPlaceholder = [[NSAttributedString alloc] initWithString:ph
+                                                                                 attributes:@{
+            NSForegroundColorAttributeName: [[UIColor whiteColor] colorWithAlphaComponent:0.42],
+            NSFontAttributeName: [UIFont systemFontOfSize:12.5],
+        }];
+        self.searchClearBtn.hidden = (self.searchQuery.length == 0);
+    } else {
+        [self dismissSearchKeyboard];
+        self.searchCountLabel.text = @"";
+        self.searchClearBtn.hidden = YES;
+    }
+}
+
+- (void)searchFieldDidChange:(UITextField *)tf {
+    self.searchQuery = tf.text ?: @"";
+    self.searchClearBtn.hidden = (self.searchQuery.length == 0);
+    [self rebuildContentStackOnly];
+}
+
+- (void)tapClearSearch {
+    self.searchQuery = @"";
+    self.searchField.text = @"";
+    self.searchClearBtn.hidden = YES;
+    [self dismissSearchKeyboard];
+    [self rebuildContentStackOnly];
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    [textField resignFirstResponder];
+    return YES;
+}
+
+- (void)textFieldDidEndEditing:(UITextField *)textField {
+    (void)textField;
+    [self restoreHostKeyWindow];
+}
+
+#pragma mark - Stable ID Lookups
+
+- (nullable IGVaultAccount *)accountById:(NSInteger)accountId {
+    if (accountId <= 0) return nil;
+    for (IGVaultAccount *a in [IGVaultStore sharedStore].accounts) {
+        if (a.accountId == accountId) return a;
+    }
+    return nil;
+}
+
+- (nullable IGVaultTemplate *)captionById:(NSInteger)templateId {
+    if (templateId <= 0) return nil;
+    for (IGVaultTemplate *t in [IGVaultStore sharedStore].captions) {
+        if (t.templateId == templateId) return t;
+    }
+    return nil;
+}
+
+- (nullable IGVaultTemplate *)bioById:(NSInteger)templateId {
+    if (templateId <= 0) return nil;
+    for (IGVaultTemplate *t in [IGVaultStore sharedStore].bios) {
+        if (t.templateId == templateId) return t;
+    }
+    return nil;
+}
+
 #pragma mark - Header & Actions
 
 - (void)tapClose {
+    [self dismissSearchKeyboard];
     if (self.onCloseRequested) self.onCloseRequested();
 }
 
 - (void)tapQuickStrip {
+    [self dismissSearchKeyboard];
     if (self.onQuickStripRequested) self.onQuickStripRequested();
 }
 
 - (void)tapSync {
+    [self dismissSearchKeyboard];
     __weak typeof(self) weakSelf = self;
     [[IGVaultStore sharedStore] syncWithCompletion:^(BOOL ok, NSString *msg) {
         [weakSelf reloadAllData];
@@ -451,6 +686,9 @@ static const CGFloat kStripHeight = 44.0;
 
 - (void)tabChanged:(UISegmentedControl *)seg {
     self.selectedTab = seg.selectedSegmentIndex;
+    self.searchQuery = @"";
+    self.searchField.text = @"";
+    [self dismissSearchKeyboard];
     [self reloadAllData];
 }
 
@@ -510,6 +748,9 @@ static const CGFloat kStripHeight = 44.0;
     if (self.presenterViewController.presentedViewController) {
         return;
     }
+    if ([self.searchField isFirstResponder]) {
+        [self.searchField resignFirstResponder];
+    }
     // Only take key window when alert actually contains text fields needing keyboard input;
     // pure ActionSheets leave Instagram's active text input & keyboard untouched.
     if (alert.textFields.count > 0) {
@@ -543,7 +784,11 @@ static const CGFloat kStripHeight = 44.0;
     IGVaultStore *store = [IGVaultStore sharedStore];
 
     NSString *grpTitle = store.isConfigured ? (store.selectedGroupName.length > 0 ? store.selectedGroupName : @"Все группы") : @"Не подключен";
+#ifdef IGFARM_SAFE_MODE
+    self.headerTitleLabel.text = [NSString stringWithFormat:@"IGVault Safe - %@", grpTitle];
+#else
     self.headerTitleLabel.text = [NSString stringWithFormat:@"IGVault - %@", grpTitle];
+#endif
 
     if (!store.isConfigured) {
         self.headerStatusLabel.text = @"Подключи токен IGF1:... из Telegram бота";
@@ -567,6 +812,11 @@ static const CGFloat kStripHeight = 44.0;
         self.headerStatusLabel.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.65];
     }
 
+    [self updateSearchBarForCurrentTab];
+    [self rebuildContentStackOnly];
+}
+
+- (void)rebuildContentStackOnly {
     self.liveTotpCodeLabel = nil;
     self.liveTotpTimerLabel = nil;
     self.liveTotpProgress = nil;
@@ -674,7 +924,7 @@ static const CGFloat kStripHeight = 44.0;
                 ? [[UIColor whiteColor] colorWithAlphaComponent:0.10]
                 : [UIColor colorWithRed:0.0 green:0.52 blue:0.84 alpha:0.85];
             UIButton *b = [self makeButton:title bg:bg target:self action:@selector(tapPinAccountFromList:)];
-            b.tag = (NSInteger)i;
+            b.tag = cand.accountId;
             [st addArrangedSubview:b];
             shown++;
             if (shown >= 6) break;
@@ -797,7 +1047,13 @@ static const CGFloat kStripHeight = 44.0;
         self.liveTotpProgress = prog;
         [tStack addArrangedSubview:prog];
 
-        UILabel *hint = [self makeCaption:@"Тап по карточке 2FA вставляет код в активное поле (или копирует)"];
+#ifdef IGFARM_SAFE_MODE
+        UILabel *hint = [self makeCaption:@"Тап по карточке 2FA копирует код в буфер (без авто-вставки)"];
+#else
+        UILabel *hint = [self makeCaption:igv_isCopyOnlyMode()
+                         ? @"Тап по карточке 2FA копирует код в буфер (режим «Только буфер»)"
+                         : @"Тап по карточке 2FA вставляет код в активное поле (или копирует)"];
+#endif
         [tStack addArrangedSubview:hint];
 
         UITapGestureRecognizer *tapTotp = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tapSlotTotp)];
@@ -881,75 +1137,73 @@ static const CGFloat kStripHeight = 44.0;
 
     // 5. Smart Bio / Profile Setup Card (claims unclaimed persona & syncs @username rename!)
     IGVaultTemplate *smartBio = [store bioForAccount:acc];
-    if (smartBio) {
-        NSUInteger bioIdx = [store.bios indexOfObject:smartBio];
-        if (bioIdx != NSNotFound) {
-            BOOL bioMine = (smartBio.claimedAccountId == acc.accountId);
-            BOOL bioBusyOther = (smartBio.claimedAccountId > 0 && !bioMine);
+    if (smartBio && smartBio.templateId > 0) {
+        NSInteger bioTid = smartBio.templateId;
+        BOOL bioMine = (smartBio.claimedAccountId == acc.accountId);
+        BOOL bioBusyOther = (smartBio.claimedAccountId > 0 && !bioMine);
 
-            UIView *bioCard = [self makeCard];
-            if (bioMine) {
-                bioCard.layer.borderWidth = 1.0;
-                bioCard.layer.borderColor = [UIColor colorWithRed:0.22 green:0.78 blue:0.46 alpha:0.5].CGColor;
-            }
-            UIStackView *bStack = [self installStackInCard:bioCard];
-            bStack.spacing = 6.0;
-
-            NSString *unamePart = smartBio.username.length > 0 ? [NSString stringWithFormat:@" (@%@)", smartBio.username] : @"";
-            NSString *statusPart = bioMine ? @" [★ этот акк]" : (bioBusyOther ? [NSString stringWithFormat:@" [занят @%@]", smartBio.claimedByLogin] : @" [свободен]");
-            UILabel *bCap = [self makeCaption:[NSString stringWithFormat:@"Профиль: %@%@%@",
-                                               smartBio.title.length > 0 ? smartBio.title : @"Bio",
-                                               unamePart,
-                                               statusPart]];
-            [bStack addArrangedSubview:bCap];
-
-            UIStackView *bRow1 = [[UIStackView alloc] init];
-            bRow1.axis = UILayoutConstraintAxisHorizontal;
-            bRow1.spacing = 5.0;
-            bRow1.distribution = UIStackViewDistributionFillEqually;
-            if (smartBio.title.length > 0) {
-                UIButton *bName = [self makeButton:@"Имя" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyName:)];
-                bName.tag = (NSInteger)bioIdx;
-                [bRow1 addArrangedSubview:bName];
-            }
-            if (smartBio.username.length > 0) {
-                UIButton *bUser = [self makeButton:@"@Ник" bg:[UIColor colorWithRed:0.0 green:0.52 blue:0.84 alpha:0.85] target:self action:@selector(tapBioCopyUsername:)];
-                bUser.tag = (NSInteger)bioIdx;
-                [bRow1 addArrangedSubview:bUser];
-            }
-            UIButton *bBody = [self makeButton:@"Био" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyBody:)];
-            bBody.tag = (NSInteger)bioIdx;
-            [bRow1 addArrangedSubview:bBody];
-            [bStack addArrangedSubview:bRow1];
-
-            if (smartBio.linkUrl.length > 0 || smartBio.linkTitle.length > 0) {
-                UIStackView *bRow2 = [[UIStackView alloc] init];
-                bRow2.axis = UILayoutConstraintAxisHorizontal;
-                bRow2.spacing = 5.0;
-                bRow2.distribution = UIStackViewDistributionFillEqually;
-                if (smartBio.linkUrl.length > 0) {
-                    UIButton *bLink = [self makeButton:@"Ссылка" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyLink:)];
-                    bLink.tag = (NSInteger)bioIdx;
-                    [bRow2 addArrangedSubview:bLink];
-                }
-                if (smartBio.linkTitle.length > 0) {
-                    UIButton *bLT = [self makeButton:@"Заг. ссылки" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyLinkTitle:)];
-                    bLT.tag = (NSInteger)bioIdx;
-                    [bRow2 addArrangedSubview:bLT];
-                }
-                [bStack addArrangedSubview:bRow2];
-            }
-
-            if (smartBio.username.length > 0 && ![[acc.login lowercaseString] isEqualToString:[smartBio.username lowercaseString]]) {
-                UIButton *renBtn = [self makeButton:[NSString stringWithFormat:@"Сменил ник -> @%@ в боте", smartBio.username]
-                                                 bg:[UIColor colorWithRed:0.16 green:0.65 blue:0.36 alpha:0.9]
-                                             target:self action:@selector(tapBioApplyRename:)];
-                renBtn.tag = (NSInteger)bioIdx;
-                [bStack addArrangedSubview:renBtn];
-            }
-
-            [self.contentStack addArrangedSubview:bioCard];
+        UIView *bioCard = [self makeCard];
+        if (bioMine) {
+            bioCard.layer.borderWidth = 1.0;
+            bioCard.layer.borderColor = [UIColor colorWithRed:0.22 green:0.78 blue:0.46 alpha:0.5].CGColor;
         }
+        UIStackView *bStack = [self installStackInCard:bioCard];
+        bStack.spacing = 6.0;
+
+        NSString *unamePart = smartBio.username.length > 0 ? [NSString stringWithFormat:@" (@%@)", smartBio.username] : @"";
+        NSString *statusPart = bioMine ? @" [★ этот акк]" : (bioBusyOther ? [NSString stringWithFormat:@" [занят @%@]", smartBio.claimedByLogin] : @" [свободен]");
+        UILabel *bCap = [self makeCaption:[NSString stringWithFormat:@"Профиль: %@%@%@",
+                                           smartBio.title.length > 0 ? smartBio.title : @"Bio",
+                                           unamePart,
+                                           statusPart]];
+        [bStack addArrangedSubview:bCap];
+
+        UIStackView *bRow1 = [[UIStackView alloc] init];
+        bRow1.axis = UILayoutConstraintAxisHorizontal;
+        bRow1.spacing = 5.0;
+        bRow1.distribution = UIStackViewDistributionFillEqually;
+        if (smartBio.title.length > 0) {
+            UIButton *bName = [self makeButton:@"Имя" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyName:)];
+            bName.tag = bioTid;
+            [bRow1 addArrangedSubview:bName];
+        }
+        if (smartBio.username.length > 0) {
+            UIButton *bUser = [self makeButton:@"@Ник" bg:[UIColor colorWithRed:0.0 green:0.52 blue:0.84 alpha:0.85] target:self action:@selector(tapBioCopyUsername:)];
+            bUser.tag = bioTid;
+            [bRow1 addArrangedSubview:bUser];
+        }
+        UIButton *bBody = [self makeButton:@"Био" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyBody:)];
+        bBody.tag = bioTid;
+        [bRow1 addArrangedSubview:bBody];
+        [bStack addArrangedSubview:bRow1];
+
+        if (smartBio.linkUrl.length > 0 || smartBio.linkTitle.length > 0) {
+            UIStackView *bRow2 = [[UIStackView alloc] init];
+            bRow2.axis = UILayoutConstraintAxisHorizontal;
+            bRow2.spacing = 5.0;
+            bRow2.distribution = UIStackViewDistributionFillEqually;
+            if (smartBio.linkUrl.length > 0) {
+                UIButton *bLink = [self makeButton:@"Ссылка" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyLink:)];
+                bLink.tag = bioTid;
+                [bRow2 addArrangedSubview:bLink];
+            }
+            if (smartBio.linkTitle.length > 0) {
+                UIButton *bLT = [self makeButton:@"Заг. ссылки" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyLinkTitle:)];
+                bLT.tag = bioTid;
+                [bRow2 addArrangedSubview:bLT];
+            }
+            [bStack addArrangedSubview:bRow2];
+        }
+
+        if (smartBio.username.length > 0 && ![[acc.login lowercaseString] isEqualToString:[smartBio.username lowercaseString]]) {
+            UIButton *renBtn = [self makeButton:[NSString stringWithFormat:@"Сменил ник -> @%@ в боте", smartBio.username]
+                                             bg:[UIColor colorWithRed:0.16 green:0.65 blue:0.36 alpha:0.9]
+                                         target:self action:@selector(tapBioApplyRename:)];
+            renBtn.tag = bioTid;
+            [bStack addArrangedSubview:renBtn];
+        }
+
+        [self.contentStack addArrangedSubview:bioCard];
     }
 
     // 6. Status & Slot Swap Controls
@@ -990,15 +1244,38 @@ static const CGFloat kStripHeight = 44.0;
     [self.contentStack addArrangedSubview:bar];
 
     if (store.accounts.count == 0) {
+        self.searchCountLabel.text = @"0";
         [self.contentStack addArrangedSubview:[self makeCaption:@"В этой группе аккаунтов нет. Нажми ↻ или выбери другую группу."]];
+        return;
+    }
+
+    NSMutableArray<IGVaultAccount *> *filtered = [NSMutableArray array];
+    for (IGVaultAccount *acc in store.accounts) {
+        if (igv_matchesQuery(self.searchQuery, @[
+            acc.login ?: @"",
+            acc.status ?: @"",
+            [IGVaultStore statusDisplayLabel:acc.status] ?: @"",
+            acc.note ?: @"",
+            acc.verdict ?: @"",
+            acc.groupName ?: @"",
+            acc.cloneLabel ?: @"",
+        ])) {
+            [filtered addObject:acc];
+        }
+    }
+    self.searchCountLabel.text = self.searchQuery.length > 0
+        ? [NSString stringWithFormat:@"%lu/%lu", (unsigned long)filtered.count, (unsigned long)store.accounts.count]
+        : [NSString stringWithFormat:@"%lu", (unsigned long)store.accounts.count];
+
+    if (filtered.count == 0) {
+        [self.contentStack addArrangedSubview:[self makeCaption:[NSString stringWithFormat:@"По запросу «%@» аккаунты не найдены.", self.searchQuery]]];
         return;
     }
 
     NSString *myClone = [IGIsolator installId];
     IGVaultAccount *pinned = [store pinnedAccount];
 
-    for (NSUInteger i = 0; i < store.accounts.count; i++) {
-        IGVaultAccount *acc = store.accounts[i];
+    for (IGVaultAccount *acc in filtered) {
         BOOL isMine = (pinned && pinned.accountId == acc.accountId) || (acc.cloneId.length > 0 && [acc.cloneId isEqualToString:myClone]);
         BOOL isOtherClone = (!isMine && acc.cloneId.length > 0);
 
@@ -1050,19 +1327,19 @@ static const CGFloat kStripHeight = 44.0;
                                          bg:isMine ? [[UIColor whiteColor] colorWithAlphaComponent:0.14] : [UIColor colorWithRed:0.16 green:0.65 blue:0.36 alpha:0.9]
                                      target:self
                                      action:isMine ? @selector(tapUnpinAccountFromList:) : @selector(tapPinAccountFromList:)];
-        pinBtn.tag = (NSInteger)i;
+        pinBtn.tag = acc.accountId;
 
         UIButton *stBtn = [self makeButton:@"Статус" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.14] target:self action:@selector(tapListStatusPicker:)];
-        stBtn.tag = (NSInteger)i;
+        stBtn.tag = acc.accountId;
 
         UIButton *lBtn = [self makeButton:@"Логин" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.14] target:self action:@selector(tapListCopyLogin:)];
-        lBtn.tag = (NSInteger)i;
+        lBtn.tag = acc.accountId;
 
         UIButton *pBtn = [self makeButton:@"Пароль" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.14] target:self action:@selector(tapListCopyPass:)];
-        pBtn.tag = (NSInteger)i;
+        pBtn.tag = acc.accountId;
 
         UIButton *tBtn = [self makeButton:@"2FA" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.14] target:self action:@selector(tapListCopyTotp:)];
-        tBtn.tag = (NSInteger)i;
+        tBtn.tag = acc.accountId;
         tBtn.enabled = (acc.totpSecret.length > 0);
         tBtn.alpha = tBtn.enabled ? 1.0 : 0.35;
 
@@ -1123,19 +1400,41 @@ static const CGFloat kStripHeight = 44.0;
     [topRow addArrangedSubview:addBtn];
     [self.contentStack addArrangedSubview:topRow];
 
-    NSArray<IGVaultTemplate *> *items = [store captionsForPack:store.activeCaptionPack];
-    if (items.count == 0) {
+    NSArray<IGVaultTemplate *> *allItems = [store captionsForPack:store.activeCaptionPack];
+    if (allItems.count == 0) {
+        self.searchCountLabel.text = @"0";
         [self.contentStack addArrangedSubview:[self makeCaption:@"Описаний пока нет. Добавь их в Telegram-боте (раздел Контент) или кнопкой «+ Новое» выше."]];
         return;
     }
 
-    UIButton *rndBtn = [self makeButton:@"Случайное неиспользованное (в 1 тап)"
-                                     bg:[UIColor colorWithRed:0.48 green:0.26 blue:0.78 alpha:0.92]
-                                 target:self action:@selector(tapSlotNextCaption)];
-    [self.contentStack addArrangedSubview:rndBtn];
+    NSMutableArray<IGVaultTemplate *> *items = [NSMutableArray array];
+    for (IGVaultTemplate *cap in allItems) {
+        if (igv_matchesQuery(self.searchQuery, @[
+            cap.pack ?: @"",
+            cap.title ?: @"",
+            cap.hook ?: @"",
+            cap.body ?: @"",
+        ])) {
+            [items addObject:cap];
+        }
+    }
+    self.searchCountLabel.text = self.searchQuery.length > 0
+        ? [NSString stringWithFormat:@"%lu/%lu", (unsigned long)items.count, (unsigned long)allItems.count]
+        : [NSString stringWithFormat:@"%lu", (unsigned long)allItems.count];
 
-    for (NSUInteger i = 0; i < items.count; i++) {
-        IGVaultTemplate *cap = items[i];
+    if (items.count == 0) {
+        [self.contentStack addArrangedSubview:[self makeCaption:[NSString stringWithFormat:@"По запросу «%@» описаний не найдено.", self.searchQuery]]];
+        return;
+    }
+
+    if (self.searchQuery.length == 0) {
+        UIButton *rndBtn = [self makeButton:@"Случайное неиспользованное (в 1 тап)"
+                                         bg:[UIColor colorWithRed:0.48 green:0.26 blue:0.78 alpha:0.92]
+                                     target:self action:@selector(tapSlotNextCaption)];
+        [self.contentStack addArrangedSubview:rndBtn];
+    }
+
+    for (IGVaultTemplate *cap in items) {
         BOOL usedOnPinned = (pinned && [pinned.usedTemplateIds containsObject:@(cap.templateId)]);
         BOOL hasSpin = [IGVaultTOTP containsSpintax:cap.body] || [IGVaultTOTP containsSpintax:cap.hook];
 
@@ -1182,20 +1481,25 @@ static const CGFloat kStripHeight = 44.0;
             UIButton *hkBtn = [self makeButton:@"Хук"
                                             bg:[UIColor colorWithRed:0.78 green:0.46 blue:0.08 alpha:0.92]
                                         target:self action:@selector(tapUseHookAtIndex:)];
-            hkBtn.tag = (NSInteger)i;
+            hkBtn.tag = cap.templateId;
             [btns addArrangedSubview:hkBtn];
         }
         if (cap.body.length > 0) {
-            UIButton *useBtn = [self makeButton:(cap.hook.length > 0 ? @"Подпись" : (hasSpin ? @"Сгенерировать" : @"Вставить / Копир."))
+#ifdef IGFARM_SAFE_MODE
+            NSString *useTitle = (cap.hook.length > 0 ? @"Подпись" : (hasSpin ? @"Сгенерировать" : @"Копировать"));
+#else
+            NSString *useTitle = (cap.hook.length > 0 ? @"Подпись" : (hasSpin ? @"Сгенерировать" : (igv_isCopyOnlyMode() ? @"Копировать" : @"Вставить / Копир.")));
+#endif
+            UIButton *useBtn = [self makeButton:useTitle
                                              bg:[UIColor colorWithRed:0.0 green:0.52 blue:0.84 alpha:0.9]
                                          target:self action:@selector(tapUseCaptionAtIndex:)];
-            useBtn.tag = (NSInteger)i;
+            useBtn.tag = cap.templateId;
             [useBtn setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
             [btns addArrangedSubview:useBtn];
         }
 
         UIButton *delBtn = [self makeButton:@"✕" bg:[UIColor colorWithRed:0.78 green:0.20 blue:0.20 alpha:0.8] target:self action:@selector(tapDeleteCaptionAtIndex:)];
-        delBtn.tag = (NSInteger)i;
+        delBtn.tag = cap.templateId;
         [delBtn.widthAnchor constraintEqualToConstant:38].active = YES;
         [btns addArrangedSubview:delBtn];
 
@@ -1208,18 +1512,68 @@ static const CGFloat kStripHeight = 44.0;
     IGVaultStore *store = [IGVaultStore sharedStore];
     IGVaultAccount *pinned = [store pinnedAccount];
 
+    // Quick status filter: All / Free / Claimed + Add button
+    NSInteger freeCnt = 0;
+    NSInteger takenCnt = 0;
+    for (IGVaultTemplate *b in store.bios) {
+        if (b.claimedAccountId > 0) takenCnt++;
+        else freeCnt++;
+    }
+
+    UISegmentedControl *bioFilter = [[UISegmentedControl alloc] initWithItems:@[
+        [NSString stringWithFormat:@"Все (%lu)", (unsigned long)store.bios.count],
+        [NSString stringWithFormat:@"Своб. (%ld)", (long)freeCnt],
+        [NSString stringWithFormat:@"Заняты (%ld)", (long)takenCnt],
+    ]];
+    bioFilter.selectedSegmentIndex = self.bioFilterMode;
+    [bioFilter setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor], NSFontAttributeName: [UIFont systemFontOfSize:11.5]} forState:UIControlStateNormal];
+    [bioFilter setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor blackColor], NSFontAttributeName: [UIFont boldSystemFontOfSize:11.5]} forState:UIControlStateSelected];
+    [bioFilter addTarget:self action:@selector(bioFilterChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.contentStack addArrangedSubview:bioFilter];
+
     UIButton *addBtn = [self makeButton:@"+ Добавить заготовку Bio"
                                      bg:[UIColor colorWithRed:0.16 green:0.65 blue:0.36 alpha:0.9]
                                  target:self action:@selector(tapAddBio)];
     [self.contentStack addArrangedSubview:addBtn];
 
     if (store.bios.count == 0) {
+        self.searchCountLabel.text = @"0";
         [self.contentStack addArrangedSubview:[self makeCaption:@"Заготовок Bio пока нет. Добавь в Telegram-боте (Контент -> Заготовки Bio) или кнопкой выше."]];
         return;
     }
 
-    for (NSUInteger i = 0; i < store.bios.count; i++) {
-        IGVaultTemplate *bio = store.bios[i];
+    NSMutableArray<IGVaultTemplate *> *filtered = [NSMutableArray array];
+    for (IGVaultTemplate *bio in store.bios) {
+        if (self.bioFilterMode == 1 && bio.claimedAccountId > 0) continue;
+        if (self.bioFilterMode == 2 && bio.claimedAccountId <= 0) continue;
+        if (!igv_matchesQuery(self.searchQuery, @[
+            bio.title ?: @"",
+            bio.username ?: @"",
+            bio.body ?: @"",
+            bio.linkUrl ?: @"",
+            bio.linkTitle ?: @"",
+            bio.pack ?: @"",
+            bio.claimedByLogin ?: @"",
+        ])) {
+            continue;
+        }
+        [filtered addObject:bio];
+    }
+
+    self.searchCountLabel.text = (self.searchQuery.length > 0 || self.bioFilterMode != 0)
+        ? [NSString stringWithFormat:@"%lu/%lu", (unsigned long)filtered.count, (unsigned long)store.bios.count]
+        : [NSString stringWithFormat:@"%lu", (unsigned long)store.bios.count];
+
+    if (filtered.count == 0) {
+        [self.contentStack addArrangedSubview:[self makeCaption:self.searchQuery.length > 0
+                                               ? [NSString stringWithFormat:@"По запросу «%@» заготовки Bio не найдены.", self.searchQuery]
+                                               : @"В этом фильтре заготовок Bio нет."]];
+        return;
+    }
+
+    for (NSUInteger idx = 0; idx < filtered.count; idx++) {
+        IGVaultTemplate *bio = filtered[idx];
+        NSInteger bioTid = bio.templateId;
         BOOL isMine = (pinned && bio.claimedAccountId == pinned.accountId);
         BOOL isTakenOther = (bio.claimedAccountId > 0 && !isMine);
 
@@ -1238,7 +1592,7 @@ static const CGFloat kStripHeight = 44.0;
         NSString *badge = isMine ? @"★ ЭТОТ АКК" : (isTakenOther ? [NSString stringWithFormat:@"● занят @%@", bio.claimedByLogin] : @"○ свободен");
         UILabel *tLbl = [[UILabel alloc] init];
         tLbl.text = [NSString stringWithFormat:@"%@%@  [%@]",
-                     bio.title.length > 0 ? bio.title : [NSString stringWithFormat:@"Профиль #%lu", (unsigned long)(i + 1)],
+                     bio.title.length > 0 ? bio.title : [NSString stringWithFormat:@"Профиль #%lu", (unsigned long)(idx + 1)],
                      unamePart,
                      badge];
         tLbl.font = [UIFont boldSystemFontOfSize:13.5];
@@ -1263,23 +1617,23 @@ static const CGFloat kStripHeight = 44.0;
             [st addArrangedSubview:lLbl];
         }
 
-        // Row 1: Copy/Inject fields
+        // Row 1: Copy fields
         UIStackView *row1 = [[UIStackView alloc] init];
         row1.axis = UILayoutConstraintAxisHorizontal;
         row1.spacing = 5.0;
         row1.distribution = UIStackViewDistributionFillEqually;
         if (bio.title.length > 0) {
             UIButton *nBtn = [self makeButton:@"Имя" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyName:)];
-            nBtn.tag = (NSInteger)i;
+            nBtn.tag = bioTid;
             [row1 addArrangedSubview:nBtn];
         }
         if (bio.username.length > 0) {
             UIButton *unBtn = [self makeButton:@"@Ник" bg:[UIColor colorWithRed:0.0 green:0.52 blue:0.84 alpha:0.85] target:self action:@selector(tapBioCopyUsername:)];
-            unBtn.tag = (NSInteger)i;
+            unBtn.tag = bioTid;
             [row1 addArrangedSubview:unBtn];
         }
         UIButton *cBtn = [self makeButton:@"Био" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyBody:)];
-        cBtn.tag = (NSInteger)i;
+        cBtn.tag = bioTid;
         [row1 addArrangedSubview:cBtn];
         [st addArrangedSubview:row1];
 
@@ -1291,12 +1645,12 @@ static const CGFloat kStripHeight = 44.0;
             row2.distribution = UIStackViewDistributionFillEqually;
             if (bio.linkUrl.length > 0) {
                 UIButton *uBtn = [self makeButton:@"Ссылка" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyLink:)];
-                uBtn.tag = (NSInteger)i;
+                uBtn.tag = bioTid;
                 [row2 addArrangedSubview:uBtn];
             }
             if (bio.linkTitle.length > 0) {
                 UIButton *ltBtn = [self makeButton:@"Заг. ссылки" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapBioCopyLinkTitle:)];
-                ltBtn.tag = (NSInteger)i;
+                ltBtn.tag = bioTid;
                 [row2 addArrangedSubview:ltBtn];
             }
             [st addArrangedSubview:row2];
@@ -1308,20 +1662,20 @@ static const CGFloat kStripHeight = 44.0;
         row3.spacing = 5.0;
         if (isMine || isTakenOther) {
             UIButton *unclBtn = [self makeButton:@"Освободить" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.13] target:self action:@selector(tapBioUnclaim:)];
-            unclBtn.tag = (NSInteger)i;
+            unclBtn.tag = bioTid;
             [row3 addArrangedSubview:unclBtn];
         } else {
             UIButton *clBtn = [self makeButton:@"Занять" bg:[UIColor colorWithRed:0.16 green:0.65 blue:0.36 alpha:0.9] target:self action:@selector(tapBioClaim:)];
-            clBtn.tag = (NSInteger)i;
+            clBtn.tag = bioTid;
             [row3 addArrangedSubview:clBtn];
         }
         if (bio.username.length > 0 && pinned && ![[pinned.login lowercaseString] isEqualToString:[bio.username lowercaseString]]) {
             UIButton *renBtn = [self makeButton:@"Ник -> в бот" bg:[UIColor colorWithRed:0.45 green:0.25 blue:0.78 alpha:0.9] target:self action:@selector(tapBioApplyRename:)];
-            renBtn.tag = (NSInteger)i;
+            renBtn.tag = bioTid;
             [row3 addArrangedSubview:renBtn];
         }
         UIButton *dBtn = [self makeButton:@"✕" bg:[UIColor colorWithRed:0.78 green:0.20 blue:0.20 alpha:0.8] target:self action:@selector(tapDeleteBioAtIndex:)];
-        dBtn.tag = (NSInteger)i;
+        dBtn.tag = bioTid;
         [dBtn.widthAnchor constraintEqualToConstant:38].active = YES;
         [row3 addArrangedSubview:dBtn];
 
@@ -1332,8 +1686,56 @@ static const CGFloat kStripHeight = 44.0;
 
 #pragma mark - Tab 3: Connection & Sync
 
+- (UIView *)makeSwitchRowTitle:(NSString *)title isOn:(BOOL)isOn tag:(NSInteger)tag action:(SEL)action {
+    UIStackView *row = [[UIStackView alloc] init];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.alignment = UIStackViewAlignmentCenter;
+    row.spacing = 8.0;
+
+    UILabel *lbl = [[UILabel alloc] init];
+    lbl.text = title;
+    lbl.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+    lbl.textColor = [UIColor whiteColor];
+    [lbl setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+
+    UISwitch *sw = [[UISwitch alloc] init];
+    sw.on = isOn;
+    sw.tag = tag;
+    sw.transform = CGAffineTransformMakeScale(0.80, 0.80);
+    [sw addTarget:self action:action forControlEvents:UIControlEventValueChanged];
+
+    [row addArrangedSubview:lbl];
+    [row addArrangedSubview:sw];
+    return row;
+}
+
 - (void)buildConnectionTab {
     IGVaultStore *store = [IGVaultStore sharedStore];
+
+#ifdef IGFARM_SAFE_MODE
+    UIView *safeCard = [self makeCard];
+    safeCard.layer.borderWidth = 1.0;
+    safeCard.layer.borderColor = [UIColor colorWithRed:0.22 green:0.82 blue:0.48 alpha:0.65].CGColor;
+    UIStackView *sSt = [self installStackInCard:safeCard];
+    sSt.spacing = 4.0;
+    UILabel *sTitle = [[UILabel alloc] init];
+    sTitle.text = @"Безопасная сборка (IGVaultSafe)";
+    sTitle.font = [UIFont boldSystemFontOfSize:13.5];
+    sTitle.textColor = [UIColor colorWithRed:0.32 green:0.92 blue:0.56 alpha:1.0];
+    [sSt addArrangedSubview:sTitle];
+    [sSt addArrangedSubview:[self makeCaption:@"• Автокликер, синтетические тапы и запись жестов вырезаны\n• Все кнопки работают строго через буфер обмена (0 авто-вставки)"]];
+    [self.contentStack addArrangedSubview:safeCard];
+#else
+    UIView *modeCard = [self makeCard];
+    UIStackView *mSt = [self installStackInCard:modeCard];
+    mSt.spacing = 4.0;
+    [mSt addArrangedSubview:[self makeSwitchRowTitle:@"Только буфер (без авто-вставки)"
+                                                isOn:igv_isCopyOnlyMode()
+                                                 tag:100
+                                              action:@selector(copyOnlySwitchChanged:)]];
+    [mSt addArrangedSubview:[self makeCaption:@"Когда ВКЛ — кнопки не трогают поля ввода Instagram, только копируют в буфер."]];
+    [self.contentStack addArrangedSubview:modeCard];
+#endif
 
     UIButton *clipBtn = [self makeButton:@"Подключить из буфера (IGF1:...)"
                                       bg:[UIColor colorWithRed:0.16 green:0.68 blue:0.36 alpha:0.95]
@@ -1391,7 +1793,63 @@ static const CGFloat kStripHeight = 44.0;
     [r2 addArrangedSubview:[self makeButton:@"Ввести вручную" bg:[[UIColor whiteColor] colorWithAlphaComponent:0.15] target:self action:@selector(tapManualConfigure)]];
     [r2 addArrangedSubview:[self makeButton:@"Отключить" bg:[UIColor colorWithRed:0.78 green:0.20 blue:0.20 alpha:0.85] target:self action:@selector(tapDisconnect)]];
     [self.contentStack addArrangedSubview:r2];
+
+#ifdef IGFARM_SAFE_MODE
+    // Isolator diagnostics & 4 layer switches directly inside Settings/Connection tab
+    UIView *isoCard = [self makeCard];
+    UIStackView *iSt = [self installStackInCard:isoCard];
+    iSt.spacing = 6.0;
+
+    UILabel *isoHdr = [[UILabel alloc] init];
+    isoHdr.text = [NSString stringWithFormat:@"Изоляция клона: %@ (%@)",
+                   [IGIsolator isActive] ? @"АКТИВНА" : @"ВЫКЛ",
+                   [IGIsolator keychainModeLabel]];
+    isoHdr.font = [UIFont boldSystemFontOfSize:13.0];
+    isoHdr.textColor = [IGIsolator isActive]
+        ? [UIColor colorWithRed:0.32 green:0.92 blue:0.56 alpha:1.0]
+        : [UIColor colorWithRed:1.0 green:0.55 blue:0.30 alpha:1.0];
+    [iSt addArrangedSubview:isoHdr];
+
+    NSString *idfvShort = [IGIsolator isolatedIDFVString];
+    if (idfvShort.length > 13) idfvShort = [idfvShort substringToIndex:13];
+    UILabel *isoMeta = [[UILabel alloc] init];
+    isoMeta.numberOfLines = 0;
+    isoMeta.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightRegular];
+    isoMeta.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.70];
+    isoMeta.text = [NSString stringWithFormat:@"Install ID: %@ | Hooks: %lu\nIDFV: %@...\n%@",
+                    [IGIsolator installId],
+                    (unsigned long)[IGIsolator patchedKeychainSlots],
+                    idfvShort,
+                    [IGIsolator secTelemetrySummary]];
+    [iSt addArrangedSubview:isoMeta];
+
+    [iSt addArrangedSubview:[self makeSwitchRowTitle:@"Keychain SandboxVault" isOn:[IGIsolator isKeychainEnabled] tag:1 action:@selector(isoLayerSwitchChanged:)]];
+    [iSt addArrangedSubview:[self makeSwitchRowTitle:@"AppGroup / Suite изоляция" isOn:[IGIsolator isAppGroupEnabled] tag:2 action:@selector(isoLayerSwitchChanged:)]];
+    [iSt addArrangedSubview:[self makeSwitchRowTitle:@"Уникальный IDFV" isOn:[IGIsolator isIDFVEnabled] tag:3 action:@selector(isoLayerSwitchChanged:)]];
+    [iSt addArrangedSubview:[self makeSwitchRowTitle:@"CloudKit фикс" isOn:[IGIsolator isCloudKitGuardEnabled] tag:4 action:@selector(isoLayerSwitchChanged:)]];
+    [iSt addArrangedSubview:[self makeCaption:@"Не переключай тумблеры на уже залогиненном аккаунте."]];
+    [self.contentStack addArrangedSubview:isoCard];
+#endif
 }
+
+#ifdef IGFARM_SAFE_MODE
+- (void)isoLayerSwitchChanged:(UISwitch *)sw {
+    switch (sw.tag) {
+        case 1: [IGIsolator setKeychainEnabled:sw.isOn]; break;
+        case 2: [IGIsolator setAppGroupEnabled:sw.isOn]; break;
+        case 3: [IGIsolator setIDFVEnabled:sw.isOn]; break;
+        case 4: [IGIsolator setCloudKitGuardEnabled:sw.isOn]; break;
+        default: break;
+    }
+    [self emitToast:@"Сохранено - перезапусти инсту (свайп вверх)"];
+}
+#else
+- (void)copyOnlySwitchChanged:(UISwitch *)sw {
+    igv_setCopyOnlyMode(sw.isOn);
+    [self emitToast:sw.isOn ? @"Режим: только буфер (безопасно)" : @"Режим: авто-вставка + буфер"];
+    [self reloadAllData];
+}
+#endif
 
 #pragma mark - Slot Handlers
 
@@ -1528,9 +1986,10 @@ static const CGFloat kStripHeight = 44.0;
 }
 
 - (void)tapListStatusPicker:(UIButton *)btn {
-    IGVaultStore *store = [IGVaultStore sharedStore];
-    if (btn.tag < 0 || btn.tag >= (NSInteger)store.accounts.count) return;
-    [self presentStatusPickerForAccount:store.accounts[btn.tag]];
+    [self dismissSearchKeyboard];
+    IGVaultAccount *acc = [self accountById:btn.tag];
+    if (!acc) return;
+    [self presentStatusPickerForAccount:acc];
 }
 
 - (void)presentInvalidSwapSheetForPinnedAccount {
@@ -1621,25 +2080,27 @@ static const CGFloat kStripHeight = 44.0;
 #pragma mark - Accounts List Handlers
 
 - (void)tapPinAccountFromList:(UIButton *)btn {
-    IGVaultStore *store = [IGVaultStore sharedStore];
-    if (btn.tag < 0 || btn.tag >= (NSInteger)store.accounts.count) return;
-    IGVaultAccount *acc = store.accounts[btn.tag];
+    [self dismissSearchKeyboard];
+    IGVaultAccount *acc = [self accountById:btn.tag];
+    if (!acc) return;
     __weak typeof(self) weakSelf = self;
-    [store bindAccount:acc completion:^(BOOL ok, NSString *msg) {
+    [[IGVaultStore sharedStore] bindAccount:acc completion:^(BOOL ok, NSString *msg) {
         (void)ok;
         weakSelf.selectedTab = 0;
         weakSelf.tabControl.selectedSegmentIndex = 0;
+        weakSelf.searchQuery = @"";
+        weakSelf.searchField.text = @"";
         [weakSelf reloadAllData];
         if (msg.length > 0) [weakSelf emitToast:msg];
     }];
 }
 
 - (void)tapUnpinAccountFromList:(UIButton *)btn {
-    IGVaultStore *store = [IGVaultStore sharedStore];
-    if (btn.tag < 0 || btn.tag >= (NSInteger)store.accounts.count) return;
-    IGVaultAccount *acc = store.accounts[btn.tag];
+    [self dismissSearchKeyboard];
+    IGVaultAccount *acc = [self accountById:btn.tag];
+    if (!acc) return;
     __weak typeof(self) weakSelf = self;
-    [store unbindAccount:acc completion:^(BOOL ok, NSString *msg) {
+    [[IGVaultStore sharedStore] unbindAccount:acc completion:^(BOOL ok, NSString *msg) {
         (void)ok;
         [weakSelf reloadAllData];
         if (msg.length > 0) [weakSelf emitToast:msg];
@@ -1647,23 +2108,24 @@ static const CGFloat kStripHeight = 44.0;
 }
 
 - (void)tapListCopyLogin:(UIButton *)btn {
-    IGVaultStore *store = [IGVaultStore sharedStore];
-    if (btn.tag < 0 || btn.tag >= (NSInteger)store.accounts.count) return;
-    IGVaultAccount *acc = store.accounts[btn.tag];
+    [self dismissSearchKeyboard];
+    IGVaultAccount *acc = [self accountById:btn.tag];
+    if (!acc) return;
     [self emitToast:igv_injectValue(acc.login, [NSString stringWithFormat:@"@%@", acc.login], YES, self.window)];
 }
 
 - (void)tapListCopyPass:(UIButton *)btn {
-    IGVaultStore *store = [IGVaultStore sharedStore];
-    if (btn.tag < 0 || btn.tag >= (NSInteger)store.accounts.count) return;
-    IGVaultAccount *acc = store.accounts[btn.tag];
+    [self dismissSearchKeyboard];
+    IGVaultAccount *acc = [self accountById:btn.tag];
+    if (!acc) return;
     [self emitToast:igv_injectValue(acc.password, @"пароль", YES, self.window)];
 }
 
 - (void)tapListCopyTotp:(UIButton *)btn {
+    [self dismissSearchKeyboard];
     IGVaultStore *store = [IGVaultStore sharedStore];
-    if (btn.tag < 0 || btn.tag >= (NSInteger)store.accounts.count) return;
-    IGVaultAccount *acc = store.accounts[btn.tag];
+    IGVaultAccount *acc = [self accountById:btn.tag];
+    if (!acc) return;
     NSInteger rem = 30;
     NSString *code = [IGVaultTOTP generateCodeForSecret:acc.totpSecret clockOffset:store.serverClockOffset secondsRemaining:&rem];
     if (code.length == 0) { [self emitToast:@"2FA не задан"]; return; }
@@ -1674,7 +2136,15 @@ static const CGFloat kStripHeight = 44.0;
 
 - (void)contentSubTabChanged:(UISegmentedControl *)seg {
     self.contentSubTab = seg.selectedSegmentIndex;
+    self.searchQuery = @"";
+    self.searchField.text = @"";
+    [self dismissSearchKeyboard];
     [self reloadAllData];
+}
+
+- (void)bioFilterChanged:(UISegmentedControl *)seg {
+    self.bioFilterMode = seg.selectedSegmentIndex;
+    [self rebuildContentStackOnly];
 }
 
 - (void)tapPickCaptionPack {
@@ -1708,10 +2178,10 @@ static const CGFloat kStripHeight = 44.0;
 }
 
 - (void)tapUseHookAtIndex:(UIButton *)btn {
+    [self dismissSearchKeyboard];
     IGVaultStore *store = [IGVaultStore sharedStore];
-    NSArray<IGVaultTemplate *> *items = [store captionsForPack:store.activeCaptionPack];
-    if (btn.tag < 0 || btn.tag >= (NSInteger)items.count) return;
-    IGVaultTemplate *cap = items[btn.tag];
+    IGVaultTemplate *cap = [self captionById:btn.tag];
+    if (!cap) return;
     NSString *resolved = [IGVaultTOTP resolveSpintax:cap.hook];
     if (cap.body.length == 0) {
         [store markTemplateUsed:cap forAccount:[store pinnedAccount]];
@@ -1721,10 +2191,10 @@ static const CGFloat kStripHeight = 44.0;
 }
 
 - (void)tapUseCaptionAtIndex:(UIButton *)btn {
+    [self dismissSearchKeyboard];
     IGVaultStore *store = [IGVaultStore sharedStore];
-    NSArray<IGVaultTemplate *> *items = [store captionsForPack:store.activeCaptionPack];
-    if (btn.tag < 0 || btn.tag >= (NSInteger)items.count) return;
-    IGVaultTemplate *cap = items[btn.tag];
+    IGVaultTemplate *cap = [self captionById:btn.tag];
+    if (!cap) return;
     NSString *raw = cap.body.length > 0 ? cap.body : cap.hook;
     NSString *resolved = [IGVaultTOTP resolveSpintax:raw];
     [store markTemplateUsed:cap forAccount:[store pinnedAccount]];
@@ -1733,10 +2203,10 @@ static const CGFloat kStripHeight = 44.0;
 }
 
 - (void)tapDeleteCaptionAtIndex:(UIButton *)btn {
+    [self dismissSearchKeyboard];
     IGVaultStore *store = [IGVaultStore sharedStore];
-    NSArray<IGVaultTemplate *> *items = [store captionsForPack:store.activeCaptionPack];
-    if (btn.tag < 0 || btn.tag >= (NSInteger)items.count) return;
-    IGVaultTemplate *cap = items[btn.tag];
+    IGVaultTemplate *cap = [self captionById:btn.tag];
+    if (!cap) return;
     __weak typeof(self) weakSelf = self;
     [store deleteTemplate:cap completion:^(BOOL ok, NSString *msg) {
         (void)ok;
@@ -1786,49 +2256,51 @@ static const CGFloat kStripHeight = 44.0;
 }
 
 - (void)tapBioCopyName:(UIButton *)btn {
-    IGVaultStore *store = [IGVaultStore sharedStore];
-    if (btn.tag < 0 || btn.tag >= (NSInteger)store.bios.count) return;
-    IGVaultTemplate *bio = store.bios[btn.tag];
+    [self dismissSearchKeyboard];
+    IGVaultTemplate *bio = [self bioById:btn.tag];
+    if (!bio) return;
     NSString *resolved = [IGVaultTOTP resolveSpintax:bio.title];
     [self emitToast:igv_injectValue(resolved, @"имя профиля", YES, self.window)];
 }
 
 - (void)tapBioCopyUsername:(UIButton *)btn {
-    IGVaultStore *store = [IGVaultStore sharedStore];
-    if (btn.tag < 0 || btn.tag >= (NSInteger)store.bios.count) return;
-    IGVaultTemplate *bio = store.bios[btn.tag];
+    [self dismissSearchKeyboard];
+    IGVaultTemplate *bio = [self bioById:btn.tag];
+    if (!bio) return;
     [self emitToast:igv_injectValue(bio.username, [NSString stringWithFormat:@"@%@", bio.username], YES, self.window)];
 }
 
 - (void)tapBioCopyBody:(UIButton *)btn {
+    [self dismissSearchKeyboard];
     IGVaultStore *store = [IGVaultStore sharedStore];
-    if (btn.tag < 0 || btn.tag >= (NSInteger)store.bios.count) return;
-    IGVaultTemplate *bio = store.bios[btn.tag];
+    IGVaultTemplate *bio = [self bioById:btn.tag];
+    if (!bio) return;
     NSString *resolved = [IGVaultTOTP resolveSpintax:bio.body];
     [store markTemplateUsed:bio forAccount:[store pinnedAccount]];
     [self emitToast:igv_injectValue(resolved, @"текст Bio", NO, self.window)];
 }
 
 - (void)tapBioCopyLink:(UIButton *)btn {
-    IGVaultStore *store = [IGVaultStore sharedStore];
-    if (btn.tag < 0 || btn.tag >= (NSInteger)store.bios.count) return;
-    IGVaultTemplate *bio = store.bios[btn.tag];
+    [self dismissSearchKeyboard];
+    IGVaultTemplate *bio = [self bioById:btn.tag];
+    if (!bio) return;
     [self emitToast:igv_injectValue(bio.linkUrl, @"ссылка Bio", YES, self.window)];
 }
 
 - (void)tapBioCopyLinkTitle:(UIButton *)btn {
-    IGVaultStore *store = [IGVaultStore sharedStore];
-    if (btn.tag < 0 || btn.tag >= (NSInteger)store.bios.count) return;
-    IGVaultTemplate *bio = store.bios[btn.tag];
+    [self dismissSearchKeyboard];
+    IGVaultTemplate *bio = [self bioById:btn.tag];
+    if (!bio) return;
     [self emitToast:igv_injectValue(bio.linkTitle, @"заголовок ссылки", YES, self.window)];
 }
 
 - (void)tapBioClaim:(UIButton *)btn {
+    [self dismissSearchKeyboard];
     IGVaultStore *store = [IGVaultStore sharedStore];
     IGVaultAccount *acc = [store pinnedAccount];
     if (!acc) { [self emitToast:@"Сначала закрепи аккаунт"]; return; }
-    if (btn.tag < 0 || btn.tag >= (NSInteger)store.bios.count) return;
-    IGVaultTemplate *bio = store.bios[btn.tag];
+    IGVaultTemplate *bio = [self bioById:btn.tag];
+    if (!bio) return;
     __weak typeof(self) weakSelf = self;
     [store claimTemplate:bio forAccount:acc unclaim:NO completion:^(BOOL ok, NSString *msg) {
         (void)ok;
@@ -1838,9 +2310,10 @@ static const CGFloat kStripHeight = 44.0;
 }
 
 - (void)tapBioUnclaim:(UIButton *)btn {
+    [self dismissSearchKeyboard];
     IGVaultStore *store = [IGVaultStore sharedStore];
-    if (btn.tag < 0 || btn.tag >= (NSInteger)store.bios.count) return;
-    IGVaultTemplate *bio = store.bios[btn.tag];
+    IGVaultTemplate *bio = [self bioById:btn.tag];
+    if (!bio) return;
     __weak typeof(self) weakSelf = self;
     [store claimTemplate:bio forAccount:nil unclaim:YES completion:^(BOOL ok, NSString *msg) {
         (void)ok;
@@ -1850,12 +2323,12 @@ static const CGFloat kStripHeight = 44.0;
 }
 
 - (void)tapBioApplyRename:(UIButton *)btn {
+    [self dismissSearchKeyboard];
     IGVaultStore *store = [IGVaultStore sharedStore];
     IGVaultAccount *acc = [store pinnedAccount];
     if (!acc) { [self emitToast:@"Сначала закрепи аккаунт"]; return; }
-    if (btn.tag < 0 || btn.tag >= (NSInteger)store.bios.count) return;
-    IGVaultTemplate *bio = store.bios[btn.tag];
-    if (bio.username.length == 0) return;
+    IGVaultTemplate *bio = [self bioById:btn.tag];
+    if (!bio || bio.username.length == 0) return;
 
     __weak typeof(self) weakSelf = self;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Обновить @ник в боте?"
@@ -1879,9 +2352,10 @@ static const CGFloat kStripHeight = 44.0;
 }
 
 - (void)tapDeleteBioAtIndex:(UIButton *)btn {
+    [self dismissSearchKeyboard];
     IGVaultStore *store = [IGVaultStore sharedStore];
-    if (btn.tag < 0 || btn.tag >= (NSInteger)store.bios.count) return;
-    IGVaultTemplate *bio = store.bios[btn.tag];
+    IGVaultTemplate *bio = [self bioById:btn.tag];
+    if (!bio) return;
     __weak typeof(self) weakSelf = self;
     [store deleteTemplate:bio completion:^(BOOL ok, NSString *msg) {
         (void)ok;
